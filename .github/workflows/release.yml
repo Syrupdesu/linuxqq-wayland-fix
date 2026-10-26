@@ -45,8 +45,38 @@ jobs:
           name: pkg-${{ matrix.label }}
           path: dist/*
 
+  # Flatpak 版 QQ（com.qq.QQ）用的注入库：必须用 QQ 的 runtime 同代（或更老）的
+  # glibc 编译，所以单独在 org.freedesktop.Sdk 里构建，打成 tar.gz 随 Release 发。
+  flatpak-libs:
+    name: flatpak libs (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64,  runner: ubuntu-latest }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install flatpak + SDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak
+          flatpak remote-add --user --if-not-exists flathub \
+            https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub org.freedesktop.Sdk//26.08
+
+      - name: Build flatpak libs
+        run: bash packaging/flatpak/build.sh 26.08
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: flatpak-libs-${{ matrix.arch }}
+          path: dist/*flatpak*
+
   release:
-    needs: build
+    needs: [build, flatpak-libs]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
