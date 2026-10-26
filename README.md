@@ -65,7 +65,8 @@ XWayaland 和各个桌面的 xdg-desktop-portal 需要正常工作，以下是�
 
 QQ 本体需另外安装（[官方下载](https://im.qq.com/linuxqq/)）。
 
-这个项目目前仅支持原生的 `linuxqq` 和 Appimage 版的 `linuxqq-appimage`，Flatpak之类的沙盒版暂不支持。
+支持原生的 `linuxqq`、Appimage 版的 `linuxqq-appimage`，以及 Flatpak 的 `com.qq.QQ`。
+Flatpak 版跑在沙盒里，用法和限制见下面的「Flatpak 版 QQ」。
 
 - Arch Linux
 
@@ -125,6 +126,45 @@ QQ 本体需另外安装（[官方下载](https://im.qq.com/linuxqq/)）。
   ```
   
   打包细节都在 `nix/package.nix`：NixOS 缺少的库搜索路径、EGL 平台、Vulkan ICD 路径等都在构建期补齐，不改动上游的任何文件。
+
+### Flatpak 版 QQ
+
+不用给沙盒加任何权限：不需要 `--socket=x11`，也不用 `flatpak override`。库放在 QQ 自己的
+数据目录 `~/.var/app/com.qq.QQ/data/linuxqq-wayland-fix/<runtime>/` 下，启动时通过
+`flatpak run --env=ZYPAK_LD_PRELOAD=...` 注入（zypak 会覆盖 `LD_PRELOAD`，只能走这个变量）。
+
+发行版的 deb/rpm/Arch 包里不带这份库——它必须在 QQ 的 runtime 同代（或更老）的 glibc 上
+编译，否则沙盒里会 `GLIBC_x.y not found`，QQ 直接起不来。从 [Releases] 下载
+`linuxqq-wayland-fix-flatpak-<runtime>-<arch>.tar.gz` 解压：
+
+```bash
+mkdir -p ~/.local/share/linuxqq-wayland-fix/flatpak/26.08
+tar -xf linuxqq-wayland-fix-flatpak-26.08-x86_64.tar.gz \
+    -C ~/.local/share/linuxqq-wayland-fix/flatpak/26.08
+linuxqq-wayland-fix          # 没装原生 QQ 时自动选 Flatpak
+linuxqq-wayland-fix --doctor
+```
+
+自己编译：`packaging/flatpak/build.sh 26.08`（会进 `org.freedesktop.Sdk//26.08`；
+机器上只有旧一代 SDK 时用 `QQWL_SDK_BRANCH=25.08`）。
+
+限制：
+
+- **屏幕共享、截图不可用**。采集代码 `broadcast-core.so` 跑在 Chromium 的 ppapi 子进程里，
+  zypak 启动时会清掉 `LD_PRELOAD`，注入库能不能一起进到这些子进程并不确定；进不去时采集退回 X11。
+  沙盒里没有 XWayland，QQ 自己用 Xvfb（`DISPLAY=:99`，1280×1024 的假屏，而且没有窗口管理器），
+  采集库枚举窗口时会撞到无效的 X atom（`BadAtom` / `X_GetProperty`），
+  **点「屏幕共享」会直接把 QQ 崩掉**。所以 Flatpak 版别点共享。
+  截图也拿不到真实输出（真实输出是 1280×800 的 Wayland），默认不注入截图库，
+  `QQ_WAYLAND_FIX_FLATPAK_SCREENSHOT=1` 只用于防闪退，画面仍不可用。
+- **剪贴板**正常工作：Flatpak + KDE 下修复默认开启（和原生相反），QQ 的 X11 剪贴板在 Xvfb 上，
+  KWin 的 XWayland 同步看不到它，不注入就完全不能和外面互贴。
+- 共享边框、提示条隐藏不做：`libqq-borderfix.so` 不注入（它修的都是共享/截图相关的窗口，
+  这两个功能在 Flatpak 下本来就用不上）。
+- ANGLE/Vulkan 自动回退、混合显卡规避在沙盒里不做（宿主 ICD 路径在沙盒内无效）。
+- Flathub 换 runtime 分支（比如 27.08）后要换成对应分支的库，`--doctor` 会检查。
+
+[Releases]: https://github.com/SHORiN-KiWATA/linuxqq-wayland-fix/releases
   
 
 ## 使用方法

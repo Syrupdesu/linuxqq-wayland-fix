@@ -114,6 +114,11 @@ clean:
 print-version:
 	@echo $(VERSION)
 
+# Flatpak 版 QQ（com.qq.QQ）用的预编译库：在 org.freedesktop.Sdk 里编译，
+# 产物在 dist/。见 packaging/flatpak/build.sh。
+flatpak-bundle:
+	bash packaging/flatpak/build.sh "$(or $(QQWL_RUNTIME_BRANCH),26.08)" "$(VERSION)"
+
 build/dmabuf-format-test: tools/dmabuf-format-test.c src/qq-wl-portal.c
 	@mkdir -p build
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra -Wno-nonnull-compare $(SS_CFLAGS) \
@@ -122,4 +127,4 @@ build/dmabuf-format-test: tools/dmabuf-format-test.c src/qq-wl-portal.c
 check-dmabuf: build/dmabuf-format-test
 	./build/dmabuf-format-test
 
-.PHONY: all install clean print-version check-dmabuf
+.PHONY: all install clean print-version check-dmabuf flatpak-bundle

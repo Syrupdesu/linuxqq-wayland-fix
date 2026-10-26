@@ -25,6 +25,15 @@
 #   QQ_SCREENSHOT_FIX_DISABLE=1 关闭截图防闪退（排查问题用）
 #   QQ_SCREENSHOT_KDE=0       关闭 KDE 的 KWin ScreenShot2 截图路径（排查问题用）
 #   QQ_BORDER_FIX_DISABLE=1   关闭窗口修补（共享边框隐藏、截图覆盖层标题与全屏；排查问题用）
+#   QQ_WAYLAND_FIX_MODE       auto（默认，优先原生 QQ，没有再找 Flatpak）| native | flatpak
+#   QQ_WAYLAND_FIX_FLATPAK_LIBDIR  Flatpak 模式用的库目录（默认先找 <LIBEXECDIR>/flatpak/<runtime>，
+#                             再找 ~/.local/share/linuxqq-wayland-fix/flatpak/<runtime>）
+#   QQ_WAYLAND_FIX_FLATPAK_SCREENSHOT=1  Flatpak 下也注入截图库（画面不正确，仅用于防闪退）
+#
+# Flatpak 版 QQ（com.qq.QQ）跑在沙盒里：不装任何 flatpak override，库放在 QQ 自己的
+# ~/.var/app/com.qq.QQ/data/linuxqq-wayland-fix/<runtime>/ 下，靠 --env 注入。
+# 沙盒内只有 Xvfb（没有 XWayland），所以屏幕共享、截图都不可用（点共享会崩），
+# 只注入剪贴板修复和通话相关的库；剪贴板在 KDE 上默认开启（Xvfb 与 KWin 的 XWayland 同步不冲突）。
 
 set -u
 
@@ -43,6 +52,15 @@ QQ_DESKTOP_IDS=(qq.desktop linuxqq.desktop)
 FIX_DESKTOP_ID=linuxqq-wayland-fix.desktop
 DESKTOP_MARK=X-LinuxQQ-Wayland-Fix
 DESKTOP_BACKUP=.linuxqq-wayland-fix.bak
+
+FLATPAK_APP_ID=com.qq.QQ
+FLATPAK_EXPORT_DIRS=(
+    "${XDG_DATA_HOME:-$HOME/.local/share}/flatpak/exports/share"
+    /var/lib/flatpak/exports/share
+)
+FLATPAK_DATA="$HOME/.var/app/$FLATPAK_APP_ID/data/linuxqq-wayland-fix"
+QQ_MODE=""
+QQ_FLATPAK_HOME=""     # 沙盒内的 $HOME（正常情况下等于宿主 $HOME）
 
 # QQ 崩溃时 Bugly 把调用栈写进 crash_files/tomb_*.txt，但 linuxqq 启动脚本每次都会清空这个目录。
 # 启动前把它们复制到缓存目录保存，--doctor 会列出最近的几次。
@@ -67,10 +85,131 @@ find_qq() {
     fi
 }
 
+# ---------- Flatpak ----------
+
+flatpak_installed() {
+    command -v flatpak >/dev/null 2>&1 &&
+        flatpak info "$FLATPAK_APP_ID" >/dev/null 2>&1
+}
+
+# app 用的 runtime 分支（如 26.08），拿不到时输出空。
+flatpak_runtime_branch() {
+    local r
+    r=$(flatpak info "$FLATPAK_APP_ID" 2>/dev/null |
+        sed -n 's/^ *Runtime: *//p' | head -1)
+    echo "${r##*/}"
+}
+
+# app 在当前 commit 的部署目录（含 files/），拿不到时输出空。
+flatpak_app_root() {
+    local loc
+    loc=$(flatpak info --show-location "$FLATPAK_APP_ID" 2>/dev/null) || return 1
+    [[ -n "$loc" && -d "$loc/files" ]] && echo "$loc"
+}
+
+# auto：原生优先，其次 Flatpak；都找不到时输出 none。
+detect_mode() {
+    case "${QQ_WAYLAND_FIX_MODE:-auto}" in
+        flatpak | native) echo "${QQ_WAYLAND_FIX_MODE:-auto}"; return 0 ;;
+    esac
+    if [[ -n "$(find_qq)" ]]; then
+        echo native
+    elif flatpak_installed; then
+        echo flatpak
+    else
+        echo none
+    fi
+}
+
+# 沙盒内的 QQ 主进程（Flatpak 有自己的 PID 命名空间，不能在宿主按 ns 比对）。
+flatpak_qq_pid() {
+    local p cmd
+    for p in $(pgrep -u "$UID" -f '^/app/extra/QQ/qq( |$)' 2>/dev/null); do
+        cmd=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null) || continue
+        [[ "$cmd" == *--type=* ]] && continue
+        echo "$p"
+        return 0
+    done
+}
+
+# 沙盒内的 $HOME。现代 flatpak 等于宿主 $HOME，但不要假设；结果缓存到库目录里。
+flatpak_sandbox_home() {
+    local cache="$FLATPAK_DATA/sandbox-home" h
+    if [[ -n "$QQ_FLATPAK_HOME" ]]; then
+        echo "$QQ_FLATPAK_HOME"
+        return 0
+    fi
+    if [[ -r "$cache" ]]; then
+        QQ_FLATPAK_HOME=$(cat "$cache")
+        echo "$QQ_FLATPAK_HOME"
+        return 0
+    fi
+    h=$(timeout 20 flatpak run --command=sh "$FLATPAK_APP_ID" -c 'printf %s "$HOME"' 2>/dev/null) || return 1
+    [[ "$h" == /* ]] || return 1
+    mkdir -p "$FLATPAK_DATA" 2>/dev/null &&
+        printf '%s\n' "$h" >"$cache" 2>/dev/null
+    QQ_FLATPAK_HOME=$h
+    echo "$h"
+}
+
+# 某个 runtime 分支的库在哪：显式指定 > 包内 > 用户目录。
+flatpak_lib_source() {
+    local branch="$1" d
+    for d in "${QQ_WAYLAND_FIX_FLATPAK_LIBDIR:-}" \
+        "$LIBDIR/flatpak/$branch" \
+        "${XDG_DATA_HOME:-$HOME/.local/share}/linuxqq-wayland-fix/flatpak/$branch"; do
+        [[ -n "$d" && -d "$d" ]] && { echo "$d"; return 0; }
+    done
+    return 1
+}
+
+# 把库放到 QQ 自己的数据目录：该路径沙盒内外一致，不需要 --filesystem。
+flatpak_data_dir() {
+    echo "$FLATPAK_DATA/${1:-$(flatpak_runtime_branch)}"
+}
+
+flatpak_prepare_libs() {
+    local branch="$1" src dst f stamped
+    src=$(flatpak_lib_source "$branch") || return 1
+    # 库包里带 runtime 戳：解压到错误的分支目录时直接拒绝，别等沙盒里 GLIBC 报错
+    if [[ -f "$src/runtime" ]]; then
+        stamped=$(cat "$src/runtime" 2>/dev/null)
+        if [[ -n "$stamped" && "$stamped" != "$branch" ]]; then
+            echo "linuxqq-wayland-fix: $src 是给 runtime $stamped 编译的，当前 QQ 用 $branch" >&2
+            return 1
+        fi
+    fi
+    dst=$(flatpak_data_dir "$branch")
+    if [[ -f "$dst/.version" && "$(cat "$dst/.version" 2>/dev/null)" == "$VERSION" ]] &&
+        [[ -r "$dst/libqq-wl-portal.so" ]]; then
+        [[ -r "$dst/libqq-clipbridge.so" ]] || cp -f "$src/libqq-clipbridge.so" "$dst/" 2>/dev/null
+        return 0
+    fi
+    mkdir -p "$dst" || return 1
+    for f in libqq-wl-portal.so libqq-clipbridge.so libqq-borderfix.so \
+        libqq-screenshot.so qq-screenshot-helper runtime; do
+        [[ -e "$src/$f" ]] && cp -f "$src/$f" "$dst/$f"
+    done
+    [[ -r "$dst/libqq-wl-portal.so" ]] || return 1
+    echo "$VERSION" >"$dst/.version" 2>/dev/null
+    return 0
+}
+
+# Flatpak 模式下是否开剪贴板修复：沙盒里 QQ 的 X11 剪贴板在 Xvfb 上，
+# KWin 的 XWayland 同步看不到它，所以默认开启（和原生 KDE 相反）。
+flatpak_clipboard_on() {
+    [[ -n "${QQ_CLIPBOARD_FIX_DISABLE:-}" && "${QQ_CLIPBOARD_FIX_DISABLE}" != 0 ]] && return 1
+    return 0
+}
+
 # 正在运行的 QQ 主进程（安装版在 /opt/QQ/qq，AppImage 版在挂载目录里，可执行文件都叫 qq）。
 # 只认本用户、同一 PID 命名空间里的：docker 等容器里的 QQ（如 napcat）在宿主上也能 pgrep 到，要排除。
 qq_main_pid() {
     local p cmd self_ns
+    if [[ "$QQ_MODE" == flatpak ]]; then
+        flatpak_qq_pid
+        return
+    fi
     self_ns=$(readlink /proc/self/ns/pid)
     for p in $(pgrep -u "$UID" -f '(^|/)qq( |$)'); do
         [[ "$(readlink "/proc/$p/ns/pid" 2>/dev/null)" == "$self_ns" ]] || continue
@@ -84,7 +223,12 @@ qq_main_pid() {
 # 运行中 QQ 主进程的可执行文件；QQ 没运行时退回 /opt/QQ/qq。
 # AppImage 版的 exe 在挂载目录里（如 /tmp/.mount_XXXX/.../qq）。
 qq_runtime_exe() {
-    local p exe
+    local p exe root
+    if [[ "$QQ_MODE" == flatpak ]]; then
+        root=$(flatpak_app_root) || return 1
+        [[ -x "$root/files/extra/QQ/qq" ]] && echo "$root/files/extra/QQ/qq"
+        return
+    fi
     p=$(qq_main_pid)
     if [[ -n "$p" ]]; then
         exe=$(readlink -f "/proc/$p/exe" 2>/dev/null)
@@ -141,7 +285,13 @@ pkg_own() {
 
 # 已安装的 QQ：包管理器优先（pacman/dpkg/rpm），查不到再退回可执行文件/AppImage。
 qq_installed() {
-    local out exe
+    local out exe fv fb
+    if [[ "$QQ_MODE" == flatpak ]]; then
+        fv=$(flatpak info "$FLATPAK_APP_ID" 2>/dev/null | sed -n 's/^ *Version: *//p' | head -1)
+        fb=$(flatpak_runtime_branch)
+        echo "Flatpak $FLATPAK_APP_ID ${fv:-?}（runtime ${fb:-?}）"
+        return
+    fi
     out=$(pkg_installed linuxqq linuxqq-appimage linuxqq-nt-bwrap)
     if [[ -z "$out" ]]; then
         exe=$(qq_runtime_exe)
@@ -260,7 +410,12 @@ portal_interfaces() {
 # QQ 的“安装根”（含 resources/app 的目录）：安装版是 /opt/QQ，AppImage 在挂载目录里。
 # 从运行中主进程的 exe 向上找；找不到时退回 AppImage 挂载根/exe 所在目录（find 仍能搜到）。
 qq_runtime_dir() {
-    local exe d i
+    local exe d i root
+    if [[ "$QQ_MODE" == flatpak ]]; then
+        root=$(flatpak_app_root) || return 1
+        echo "$root/files/extra/QQ"
+        return 0
+    fi
     exe=$(qq_runtime_exe) || return 1
     d=$(dirname "$exe")
     for i in 1 2 3 4 5; do
@@ -298,6 +453,7 @@ vulkan_available() {
 # 部分设备上 Wayland + ANGLE 的 GLES 后端会把屏幕共享画面渲染花，
 # 换用 Vulkan 后端可避开；没有 Vulkan 时可以手动选 swiftshader（软件，慢）。
 angle_mode() {
+    [[ "$QQ_MODE" == flatpak ]] && { echo none; return; }
     case "${QQ_WAYLAND_FIX_ANGLE:-auto}" in
         auto)
             if vulkan_available && ! angle_vulkan_failed; then echo vulkan; else echo none; fi
@@ -359,6 +515,7 @@ angle_vulkan_failed() {
 # Chromium/ANGLE 在双显卡下就会走坏路径，观看共享花屏。把 QQ 能看到的 Vulkan 设备
 # 限制到显示 GPU 的 ICD 即可规避。显示在 N 卡、用户自己设过、或没有非 NVIDIA ICD 时都不动。
 restrict_vulkan_icds() {
+    [[ "$QQ_MODE" == flatpak ]] && return 1
     [[ -n "${VK_DRIVER_FILES:-}${VK_ICD_FILENAMES:-}" ]] && return 1
     [[ "$(angle_mode)" == "vulkan" ]] || return 1
     local vendor
@@ -417,6 +574,7 @@ watch_angle_vulkan() {
 # KDE Plasma 自带 XWayland↔Wayland 剪贴板同步（KWin/Klipper），与我们的桥冲突会让 QQ 崩溃，
 # 所以 KDE 上默认不预加载剪贴板修复；QQ_CLIPBOARD_FIX_FORCE=1 可强制启用。
 clipboard_auto_disabled() {
+    [[ "$QQ_MODE" == flatpak ]] && return 1
     [[ -z "${QQ_CLIPBOARD_FIX_FORCE:-}" ]] || return 1
     [[ "${XDG_CURRENT_DESKTOP:-}" == *KDE* || -n "${KDE_FULL_SESSION:-}" ]]
 }
@@ -433,14 +591,18 @@ clipboard_state() {
 
 # 当前生效的 QQ 版本目录：热更新版本优先，否则用安装目录。
 qq_version_dir() {
-    local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/QQ/versions" cur=""
+    local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/QQ/versions" cur="" root=/opt/QQ/resources/app
+    if [[ "$QQ_MODE" == flatpak ]]; then
+        cfg="$HOME/.var/app/$FLATPAK_APP_ID/config/QQ/versions"
+        root="$(flatpak_app_root 2>/dev/null)/files/extra/QQ/resources/app"
+    fi
     if [[ -f "$cfg/config.json" ]]; then
         cur=$(sed -n 's/.*"curVersion"[^"]*"\([^"]*\)".*/\1/p' "$cfg/config.json" | head -1)
     fi
     if [[ -n "$cur" && -d "$cfg/$cur" ]]; then
         echo "$cfg/$cur"
-    elif [[ -d /opt/QQ/resources/app ]]; then
-        echo /opt/QQ/resources/app
+    elif [[ -d "$root" ]]; then
+        echo "$root"
     fi
 }
 
@@ -454,7 +616,7 @@ screenshot_helper_desktop() {
 system_desktop() {
     local d dirs
     IFS=: read -ra dirs <<< "${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-    for d in "${dirs[@]}" /usr/share "$(dirname "$(dirname "$LIBDIR")")/share"; do
+    for d in "${dirs[@]}" /usr/share "${FLATPAK_EXPORT_DIRS[@]}" "$(dirname "$(dirname "$LIBDIR")")/share"; do
         d=${d%/}
         [[ -n "$d" && -r "$d/applications/$1" ]] || continue
         [[ "$d/applications" -ef "$USER_APPS" ]] && continue
@@ -517,12 +679,13 @@ refresh_user_apps() {
 tick() { printf '\e[32m✓\e[0m %s\n' "$*"; }
 
 install_desktop() {
-    local id src b t targets=() backed=() hidden=0
-    for id in "${QQ_DESKTOP_IDS[@]}"; do
+    local id src b t targets=() backed=() hidden=0 ids=("${QQ_DESKTOP_IDS[@]}")
+    [[ "$(detect_mode)" == flatpak ]] && ids+=(com.qq.QQ.desktop)
+    for id in "${ids[@]}"; do
         src=$(system_desktop "$id") && targets+=("$id=$src")
     done
     if [[ ${#targets[@]} -eq 0 ]]; then
-        echo "linuxqq-wayland-fix: 找不到 QQ 的快捷方式（${QQ_DESKTOP_IDS[*]}），确认已安装 linuxqq 或 linuxqq-appimage" >&2
+        echo "linuxqq-wayland-fix: 找不到 QQ 的快捷方式（${ids[*]}），确认已安装 linuxqq、linuxqq-appimage 或 Flatpak 版 com.qq.QQ" >&2
         return 1
     fi
     mkdir -p "$USER_APPS" || return 1
@@ -544,7 +707,7 @@ install_desktop() {
 
 uninstall_desktop() {
     local id f qq=0 shown=0 restored=()
-    for id in "${QQ_DESKTOP_IDS[@]}" "$FIX_DESKTOP_ID"; do
+    for id in "${QQ_DESKTOP_IDS[@]}" com.qq.QQ.desktop "$FIX_DESKTOP_ID"; do
         f="$USER_APPS/$id"
         if is_our_desktop "$f"; then
             rm -f "$f" || return 1
@@ -574,31 +737,67 @@ doctor() {
     echo "linuxqq-wayland-fix $VERSION 自检"
     echo
     echo "[基础]"
-    local qq; qq=$(find_qq)
-    [[ -n "$qq" ]] && pass "QQ 启动方式: $qq" || bad "找不到 QQ（linuxqq 或 /opt/QQ/qq），可用 QQ_WAYLAND_FIX_QQ 指定"
-    local qqinst; qqinst=$(qq_installed)
-    if [[ -n "$qqinst" ]]; then
+    local qq qqinst id overridden=()
+    qq=$(find_qq)
+    qqinst=$(qq_installed)
+    if [[ "$QQ_MODE" == flatpak ]]; then
+        local froot
+        froot=$(flatpak_app_root 2>/dev/null)
         pass "QQ 安装: $qqinst"
+        if [[ -n "$froot" ]]; then
+            pass "QQ 安装位置: $froot"
+        else
+            bad "找不到 com.qq.QQ 的部署目录（flatpak info --show-location 为空）"
+        fi
+        pass "运行方式: flatpak run（不给沙盒加任何权限，也不用 override）"
     else
-        note "未检测到已安装的 linuxqq / linuxqq-appimage 包（可能手动安装）"
+        [[ -n "$qq" ]] && pass "QQ 启动方式: $qq" || bad "找不到 QQ（linuxqq 或 /opt/QQ/qq），可用 QQ_WAYLAND_FIX_QQ 指定"
+        if [[ -n "$qqinst" ]]; then
+            pass "QQ 安装: $qqinst"
+        else
+            note "未检测到已安装的 linuxqq / linuxqq-appimage 包（可能手动安装）"
+        fi
     fi
-    local id overridden=()
-    for id in "${QQ_DESKTOP_IDS[@]}"; do
+    local -a dstop=("${QQ_DESKTOP_IDS[@]}")
+    [[ "$QQ_MODE" == flatpak ]] && dstop+=(com.qq.QQ.desktop)
+    for id in "${dstop[@]}"; do
         is_our_desktop "$USER_APPS/$id" && overridden+=("$(tilde "$USER_APPS/$id")")
     done
     [[ ${#overridden[@]} -gt 0 ]] && pass "已覆盖原生 QQ 快捷方式: ${overridden[*]}（linuxqq-wayland-fix uninstall 恢复）"
-    [[ -r "$SCREENSHARE_LIB" ]] && pass "屏幕共享修复: $SCREENSHARE_LIB" || bad "找不到 $SCREENSHARE_LIB"
-    if clipboard_auto_disabled; then
-        note "剪贴板修复: KDE 默认禁用（Plasma 自带同步，QQ 剪贴板照常可用；QQ_CLIPBOARD_FIX_FORCE=1 强制启用）"
-    elif [[ -r "$CLIPBOARD_LIB" ]]; then
-        pass "剪贴板修复: $CLIPBOARD_LIB"
+    if [[ "$QQ_MODE" == flatpak ]]; then
+        local fdir; fdir=$(flatpak_data_dir "$(flatpak_runtime_branch)")
+        flatpak_prepare_libs "$(flatpak_runtime_branch)" 2>/dev/null &&
+            pass "修复库: $fdir（runtime $(flatpak_runtime_branch)）" ||
+            bad "没有为 runtime $(flatpak_runtime_branch) 准备的库；把发行版的 flatpak 库包解压到 ${XDG_DATA_HOME:-$HOME/.local/share}/linuxqq-wayland-fix/flatpak/ 或用 QQ_WAYLAND_FIX_FLATPAK_LIBDIR 指定"
+        if flatpak_clipboard_on; then
+            [[ -r "$fdir/libqq-clipbridge.so" ]] \
+                && pass "剪贴板修复: 沙盒内 X11 剪贴板在 Xvfb 上，默认强制开启（KDE 也开）" \
+                || bad "剪贴板修复: 缺 $fdir/libqq-clipbridge.so，沙盒里和外面互贴会失效"
+        else
+            note "剪贴板修复: 已用 QQ_CLIPBOARD_FIX_DISABLE 关闭"
+        fi
+        if [[ "${QQ_WAYLAND_FIX_FLATPAK_SCREENSHOT:-}" =~ ^(1|true|yes)$ ]]; then
+            note "截图修复: 沙盒内没有 XWayland（QQ 用 Xvfb），截图画面不可用，仅注入库防闪退"
+        else
+            note "截图修复: Flatpak 沙盒下不支持（没有 XWayland，Xvfb 的屏幕几何是假的）"
+        fi
     else
-        bad "找不到 $CLIPBOARD_LIB"
+        [[ -r "$SCREENSHARE_LIB" ]] && pass "屏幕共享修复: $SCREENSHARE_LIB" || bad "找不到 $SCREENSHARE_LIB"
+        if clipboard_auto_disabled; then
+            note "剪贴板修复: KDE 默认禁用（Plasma 自带同步，QQ 剪贴板照常可用；QQ_CLIPBOARD_FIX_FORCE=1 强制启用）"
+        elif [[ -r "$CLIPBOARD_LIB" ]]; then
+            pass "剪贴板修复: $CLIPBOARD_LIB"
+        else
+            bad "找不到 $CLIPBOARD_LIB"
+        fi
+        [[ -r "$SCREENSHOT_LIB" ]] && pass "截图防闪退: $SCREENSHOT_LIB" || bad "找不到 $SCREENSHOT_LIB"
+        [[ -r "$BORDERFIX_LIB" ]] && pass "窗口修补（共享边框/截图覆盖层）: $BORDERFIX_LIB" \
+            || note "找不到 $BORDERFIX_LIB（共享边框会变成窗口、截图覆盖层不平铺）"
     fi
-    [[ -r "$SCREENSHOT_LIB" ]] && pass "截图防闪退: $SCREENSHOT_LIB" || bad "找不到 $SCREENSHOT_LIB"
     # 截图链（wlroots 系 / niri / COSMIC 等）：靠合成器的截屏协议，ext-image-copy-capture 优先、
     # wlr-screencopy 兜底。只在装了 wayland-info 时检查；COSMIC 只有 ext，0.2.21 及之前的库只认 wlr。
-    if [[ "${XDG_CURRENT_DESKTOP:-}" != *GNOME* && "${XDG_CURRENT_DESKTOP:-}" != *KDE* ]] &&
+    if [[ "$QQ_MODE" != flatpak ]] &&
+        [[ "${XDG_CURRENT_DESKTOP:-}" != *GNOME* && "${XDG_CURRENT_DESKTOP:-}" != *KDE* ]] &&
         [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wayland-info >/dev/null 2>&1; then
         local globals has_ext=0 has_wlr=0
         globals=$(wayland-info 2>/dev/null)
@@ -616,7 +815,7 @@ doctor() {
     fi
     # 截图链（GNOME）：没有 Wayland 截屏协议，靠 helper 走门户。库里没有门户分支（0.2.10 之前的包）
     # 或 helper 缺失时，截图会静默地全黑，日志里才有原因。KDE 走 KWin ScreenShot2，在后面单独检查。
-    if [[ "${XDG_CURRENT_DESKTOP:-}" == *GNOME* ]]; then
+    if [[ "$QQ_MODE" != flatpak && "${XDG_CURRENT_DESKTOP:-}" == *GNOME* ]]; then
         local sh_help="$LIBDIR/qq-screenshot-helper" sh_desk
         if [[ -r "$SCREENSHOT_LIB" ]]; then
             # 标记用门户路径的开关名：真正发起门户调用的是 helper 进程，库里没有 D-Bus 接口串。
@@ -635,9 +834,23 @@ doctor() {
             note "截图: 缺 qq-screenshot-helper.desktop（门户用它认调用者）"
         fi
     fi
-    [[ -r "$BORDERFIX_LIB" ]] && pass "窗口修补（共享边框/截图覆盖层）: $BORDERFIX_LIB" || note "找不到 $BORDERFIX_LIB（共享边框会变成窗口、截图覆盖层不平铺）"
-    [[ -n "${WAYLAND_DISPLAY:-}" ]] && pass "Wayland 会话: $WAYLAND_DISPLAY" || note "WAYLAND_DISPLAY 为空，不在 Wayland 会话里？"
-    [[ -n "${DISPLAY:-}" ]] && pass "XWayland: $DISPLAY" || bad "DISPLAY 为空：QQ 的界面与剪贴板仍需要 XWayland"
+    if [[ "$QQ_MODE" == flatpak ]]; then
+        note "屏幕共享：Flatpak 沙盒里不可用，点「屏幕共享」会把 QQ 崩掉"
+        local sqpid sdisp
+        sqpid=$(qq_main_pid)
+        sdisp=""
+        [[ -n "$sqpid" ]] && sdisp=$(tr '\0' '\n' < "/proc/$sqpid/environ" 2>/dev/null |
+            sed -n 's/^DISPLAY=//p' | head -1)
+        if [[ -n "$sdisp" ]]; then
+            note "X11: 沙盒内 DISPLAY=$sdisp（Xvfb，不是 XWayland；Flatpak 版的正常形态）"
+        else
+            note "X11: 沙盒内没有 DISPLAY（QQ 未运行，或上游改了启动方式）"
+        fi
+    else
+        [[ -n "${WAYLAND_DISPLAY:-}" ]] && pass "Wayland 会话: $WAYLAND_DISPLAY" || note "WAYLAND_DISPLAY 为空，不在 Wayland 会话里？"
+        [[ -n "${DISPLAY:-}" ]] && pass "XWayland: $DISPLAY" || bad "DISPLAY 为空：QQ 的界面与剪贴板仍需要 XWayland"
+    fi
+    if [[ "$QQ_MODE" != flatpak ]]; then
     case "$(angle_mode)" in
         vulkan) pass "ANGLE 后端: vulkan（检测到 Vulkan，可规避观看共享花屏）" ;;
         swiftshader) note "ANGLE 后端: swiftshader（软件渲染，较慢，由 QQ_WAYLAND_FIX_ANGLE 指定）" ;;
@@ -658,6 +871,7 @@ doctor() {
             pass "混合显卡: 启动时会自动把 QQ 的 Vulkan 限定到显示 GPU（规避观看共享花屏）"
         fi
     fi
+    fi
 
     echo
     echo "[QQ 内部实现（QQ 更新后用来判断修复是否还适用）]"
@@ -667,7 +881,7 @@ doctor() {
     local roots=()
     [[ -n "$vdir" ]] && roots+=("$vdir")
     [[ -n "$rdir" ]] && roots+=("$rdir")
-    roots+=(/opt/QQ)
+    [[ "$QQ_MODE" != flatpak ]] && roots+=(/opt/QQ)
     bc=$(find "${roots[@]}" -name broadcast-core.so -print -quit 2>/dev/null)
     av=$(find "${roots[@]}" -name libAVSDKPlugin.so -print -quit 2>/dev/null)
     local wrapper_candidates=()
@@ -675,14 +889,18 @@ doctor() {
     if [[ -n "$rdir" ]]; then
         wrapper_candidates+=("$rdir/wrapper.node" "$rdir/resources/app/wrapper.node")
     fi
-    wrapper_candidates+=(/opt/QQ/resources/app/wrapper.node)
+    [[ "$QQ_MODE" != flatpak ]] && wrapper_candidates+=(/opt/QQ/resources/app/wrapper.node)
     wrapper=$(ls "${wrapper_candidates[@]}" 2>/dev/null | head -1)
     if [[ -z "$bc" ]]; then
-        if [[ -z "$rdir" && -e /opt/linuxqq-appimage ]]; then
+        if [[ "$QQ_MODE" == flatpak ]]; then
+            bad "找不到 broadcast-core.so（Flatpak 部署目录: ${rdir:-?}）"
+        elif [[ -z "$rdir" && -e /opt/linuxqq-appimage ]]; then
             note "找不到 broadcast-core.so：AppImage 需要 QQ 运行中才能检查内部实现（启动 QQ 后再运行 --doctor）"
         else
             bad "找不到 broadcast-core.so（QQ 版本目录: ${vdir:-?}）"
         fi
+    elif [[ "$QQ_MODE" == flatpak ]]; then
+        note "屏幕共享：Flatpak 沙盒里不可用，跳过采集实现检查"
     else
         grep -aq MonitorCapture_WaylandProc "$bc" \
             && pass "屏幕共享：存在 Wayland 采集线程" \
@@ -729,7 +947,9 @@ doctor() {
     else
         pass "桌面环境: $de（$st）"
     fi
-    if command -v busctl >/dev/null 2>&1; then
+    if [[ "$QQ_MODE" == flatpak ]]; then
+        note "Portal: Flatpak 沙盒里用不上（屏幕共享、截图都不走 portal），跳过"
+    elif command -v busctl >/dev/null 2>&1; then
         local psvc pfile pvia pdbus pown pstate pdesc piface ptypes
         psvc=$(pkg_installed xdg-desktop-portal)
         piface=$(portal_interfaces)
@@ -785,7 +1005,7 @@ doctor() {
     else
         note "没有 wayland-info，跳过剪贴板协议检查（安装 wayland-utils 可检查）"
     fi
-    if [[ "${XDG_CURRENT_DESKTOP:-}" == *KDE* ]]; then
+    if [[ "$QQ_MODE" != flatpak && "${XDG_CURRENT_DESKTOP:-}" == *KDE* ]]; then
         local kde_helper="$LIBDIR/qq-screenshot-helper" kde_desktop
         kde_desktop=$(screenshot_helper_desktop)
         if [[ ! -x "$kde_helper" ]]; then
@@ -840,6 +1060,12 @@ doctor() {
     pid=$(qq_main_pid)
     if [[ -z "$pid" ]]; then
         pass "QQ 未运行"
+    elif [[ "$QQ_MODE" == flatpak ]]; then
+        if grep -qa 'linuxqq-wayland-fix' "/proc/$pid/maps" 2>/dev/null; then
+            pass "QQ（PID $pid）已注入（Flatpak）"
+        else
+            bad "QQ（PID $pid）没有注入：请完全退出 QQ，再从「QQ（Wayland修复版）」打开"
+        fi
     elif tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -q 'libqq-wl-portal.so'; then
         pass "QQ（PID $pid）已注入"
     else
@@ -864,6 +1090,12 @@ doctor() {
     [[ $fail -eq 0 ]]
 }
 
+QQ_MODE=$(detect_mode)
+if [[ "$QQ_MODE" == flatpak ]]; then
+    # Flatpak 版 QQ 的崩溃记录在它自己的 XDG_CONFIG_HOME 下
+    QQ_CRASH_DIR="$HOME/.var/app/$FLATPAK_APP_ID/config/QQ/crash_files"
+fi
+
 case "${1:-}" in
     --doctor) doctor; exit $? ;;
     --version) echo "linuxqq-wayland-fix $VERSION"; exit 0 ;;
@@ -872,10 +1104,73 @@ case "${1:-}" in
     --help|-h) sed -n '2,/^[^#]/s/^# \{0,1\}//p' "$0"; exit 0 ;;
 esac
 
-QQ=$(find_qq)
-if [[ -z "$QQ" ]]; then
-    echo "linuxqq-wayland-fix: 找不到 QQ（linuxqq 或 /opt/QQ/qq），可用 QQ_WAYLAND_FIX_QQ 指定" >&2
+if [[ "$QQ_MODE" == none ]]; then
+    echo "linuxqq-wayland-fix: 找不到 QQ（linuxqq、/opt/QQ/qq 或 Flatpak com.qq.QQ），可用 QQ_WAYLAND_FIX_QQ 指定" >&2
     exit 1
+fi
+if [[ "$QQ_MODE" != flatpak ]]; then
+    QQ=$(find_qq)
+    if [[ -z "$QQ" ]]; then
+        echo "linuxqq-wayland-fix: 找不到 QQ（linuxqq 或 /opt/QQ/qq），可用 QQ_WAYLAND_FIX_QQ 指定" >&2
+        exit 1
+    fi
+fi
+
+keep_crash_records
+
+if [[ "$QQ_MODE" == flatpak ]]; then
+    branch=$(flatpak_runtime_branch)
+    if [[ -z "$branch" ]]; then
+        echo "linuxqq-wayland-fix: 读不到 com.qq.QQ 的 runtime 分支（flatpak info）" >&2
+        exit 1
+    fi
+    if ! flatpak_prepare_libs "$branch"; then
+        echo "linuxqq-wayland-fix: 没有为 runtime $branch 准备的库。" >&2
+        echo "  把发行版的 flatpak 库包解压到 ${XDG_DATA_HOME:-$HOME/.local/share}/linuxqq-wayland-fix/flatpak/，" >&2
+        echo "  或用 QQ_WAYLAND_FIX_FLATPAK_LIBDIR 指向包含这些库的目录。" >&2
+        exit 1
+    fi
+    fhome=$(flatpak_sandbox_home) || fhome="$HOME"
+    fdir="$fhome/.var/app/$FLATPAK_APP_ID/data/linuxqq-wayland-fix/$branch"
+
+    # 沙盒里 QPA 是纯 Wayland（qq.sh 自己带 --ozone-platform=wayland），
+    # 注入只能走 ZYPAK_LD_PRELOAD：zypak-helper 会覆盖 LD_PRELOAD。
+    #
+    # 不注入 borderfix：它的三个用途（共享边框、截图覆盖层全屏、提示条隐藏）里前两个
+    # 在 Flatpak 下本来就用不上，而它在共享相关的 Wayland 消息里改写 attach 后，
+    # 和沙盒里 Xvfb 的采集路径撞在一起会把 QQ 弄崩。
+    preload="$fdir/libqq-wl-portal.so"
+    clip=off
+    if flatpak_clipboard_on && [[ -r "$fdir/libqq-clipbridge.so" ]]; then
+        preload="$preload:$fdir/libqq-clipbridge.so"
+        clip=on
+    fi
+    shot=off
+    if [[ "${QQ_WAYLAND_FIX_FLATPAK_SCREENSHOT:-}" =~ ^(1|true|yes)$ ]] &&
+        [[ -r "$fdir/libqq-screenshot.so" ]]; then
+        preload="$preload:$fdir/libqq-screenshot.so"
+        shot=on
+    fi
+    envs=(
+        "--env=ZYPAK_LD_PRELOAD=$preload"
+        "--env=XDG_SESSION_TYPE=x11"
+        "--env=MESA_SHADER_CACHE_DISABLE=${MESA_SHADER_CACHE_DISABLE:-true}"
+    )
+    if [[ "$shot" == on ]]; then
+        envs+=("--env=QQ_SCREENSHOT_HELPER=$fdir/qq-screenshot-helper")
+    else
+        envs+=("--env=QQ_SCREENSHOT_FIX_DISABLE=1")
+    fi
+    # 用户自己设的 QQ_* 调试开关：沙盒不继承宿主环境，要显式传进去
+    while IFS='=' read -r k v; do
+        case "$k" in
+        QQ_WAYLAND_FIX_* | QQ_CLIPBOARD_FIX_FORCE | QQ_SCREENSHOT_HELPER | QQ_SCREENSHOT_FIX_DISABLE) continue ;;
+        QQ_*) envs+=("--env=$k=$v") ;;
+        esac
+    done < <(env)
+
+    { echo "=== linuxqq-wayland-fix $VERSION $(date '+%F %T') flatpak $FLATPAK_APP_ID runtime=$branch clipboard=$clip screenshot=$shot"; } >"$LOG" 2>/dev/null || LOG=/dev/null
+    exec flatpak run "${envs[@]}" "$FLATPAK_APP_ID" --ozone-platform=wayland "$@" >>"$LOG" 2>&1
 fi
 
 preload=""
