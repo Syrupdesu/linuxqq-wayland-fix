@@ -1055,7 +1055,13 @@ doctor() {
         else
             note "注入功能: 库包里没有 libqq-inject.so 或 inject/（旧版库包），语音消息、闪传卡片等不可用"
         fi
-        note "窗口修补（libqq-borderfix.so）: Flatpak 下暂不注入"
+        if [[ -n "${QQ_BORDER_FIX_DISABLE:-}" && "${QQ_BORDER_FIX_DISABLE}" != 0 ]]; then
+            note "窗口修补: 已由 QQ_BORDER_FIX_DISABLE 关闭"
+        elif [[ -r "$fjs/libqq-borderfix.so" ]]; then
+            pass "窗口修补（共享边框/提示条/视频交给系统播放器）: 已启用"
+        else
+            note "窗口修补: 库包里没有 libqq-borderfix.so，共享边框会显示成窗口"
+        fi
     else
         [[ -r "$BORDERFIX_LIB" ]] && pass "窗口修补（共享边框/截图覆盖层）: $BORDERFIX_LIB" || note "找不到 $BORDERFIX_LIB（共享边框会变成窗口、截图覆盖层不平铺）"
         if ptt_enabled; then
@@ -1413,10 +1419,16 @@ if [[ "$QQ_MODE" == flatpak ]]; then
     # 沙盒里 QPA 是纯 Wayland（qq.sh 自己带 --ozone-platform=wayland），
     # 注入只能走 ZYPAK_LD_PRELOAD：zypak-helper 会覆盖 LD_PRELOAD。
     #
-    # 不注入 borderfix：它的三个用途（共享边框、截图覆盖层全屏、提示条隐藏）里前两个
-    # 在 Flatpak 下本来就用不上，而它在共享相关的 Wayland 消息里改写 attach 后，
-    # 和沙盒里 Xvfb 的采集路径撞在一起会把 QQ 弄崩。
     preload="$fdir/libqq-wl-portal.so"
+    # borderfix（共享边框隐藏、截图覆盖层全屏、提示条隐藏、视频交给系统播放器）在 socket 层
+    # 改写 Wayland 消息，与沙盒无关。视频走沙盒里的 xdg-open → OpenURI portal，由宿主的默认
+    # 播放器打开；有没有默认播放器在宿主这边查（video_player_mode），结果传进去。
+    border=off
+    if [[ -z "${QQ_BORDER_FIX_DISABLE:-}" || "${QQ_BORDER_FIX_DISABLE}" == 0 ]] &&
+        [[ -r "$fdir/libqq-borderfix.so" ]]; then
+        preload="$preload:$fdir/libqq-borderfix.so"
+        border=on
+    fi
     clip=off
     if flatpak_clipboard_on && [[ -r "$fdir/libqq-clipbridge.so" ]]; then
         preload="$preload:$fdir/libqq-clipbridge.so"
@@ -1446,6 +1458,7 @@ if [[ "$QQ_MODE" == flatpak ]]; then
     else
         envs+=("--env=QQ_SCREENSHOT_FIX_DISABLE=1")
     fi
+    [[ "$border" == on ]] && envs+=("--env=QQ_WAYLAND_FIX_VIDEO_PLAYER=$(video_player_mode)")
     if [[ "$inject" == on ]]; then
         envs+=("--env=QQ_WAYLAND_FIX_INJECT=$fdir/inject/main.cjs")
         [[ -x "$fdir/qq-ptt-decode" ]] || envs+=("--env=QQ_PTT_FIX_DISABLE=1")
@@ -1458,7 +1471,7 @@ if [[ "$QQ_MODE" == flatpak ]]; then
         esac
     done < <(env)
 
-    { echo "=== linuxqq-wayland-fix $VERSION $(date '+%F %T') flatpak $FLATPAK_APP_ID runtime=$branch clipboard=$clip screenshot=$shot inject=$inject"; } >"$LOG" 2>/dev/null || LOG=/dev/null
+    { echo "=== linuxqq-wayland-fix $VERSION $(date '+%F %T') flatpak $FLATPAK_APP_ID runtime=$branch clipboard=$clip screenshot=$shot inject=$inject border=$border"; } >"$LOG" 2>/dev/null || LOG=/dev/null
     exec flatpak run "${envs[@]}" "$FLATPAK_APP_ID" --ozone-platform=wayland "$@" >>"$LOG" 2>&1
 fi
 
