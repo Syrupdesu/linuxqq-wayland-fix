@@ -11,7 +11,7 @@
 # 环境变量：
 #   QQ_WAYLAND_FIX_QQ         QQ 的启动命令（默认先找 PATH 里的 linuxqq，再找 /opt/QQ/qq）
 #   QQ_WAYLAND_FIX_LOG        日志文件（默认 $XDG_RUNTIME_DIR/linuxqq-wayland-fix.log）
-#   QQ_WAYLAND_FIX_ANGLE      ANGLE 后端：auto（默认，检测到 Vulkan 且显示 GPU 不是 NVIDIA 时用 vulkan）| vulkan | swiftshader | off
+#   QQ_WAYLAND_FIX_ANGLE      ANGLE 后端：auto（默认，检测到 Vulkan 且显示 GPU 不是 NVIDIA 时用 vulkan；Flatpak 版不开）| vulkan | swiftshader | off
 #                             auto 下 vulkan 画不出窗口时会自动改用默认后端重开，并记住这块显卡（QQ 更新后重试）
 #   VK_DRIVER_FILES           Vulkan 设备列表。混合显卡下不设时，启动器会自动限定到显示 GPU
 #                             （规避观看共享花屏，见 docs/原理详解.md#附观看共享花屏）；自己设了就不动
@@ -167,6 +167,24 @@ flatpak_sandbox_home() {
         printf '%s\n' "$h" >"$cache" 2>/dev/null
     QQ_FLATPAK_HOME=$h
     echo "$h"
+}
+
+# 沙盒里看到的 Vulkan 驱动（ICD json 的沙盒内路径，一行一个）。驱动来自 Flatpak 的 GL 扩展，
+# 合并在 /usr/lib/<triplet>/GL/vulkan/icd.d，宿主上看不到这个合并目录，只能进沙盒查一次。
+# 缓存按 QQ 版本 + 已装的 GL 扩展区分，扩展更新（如换 NVIDIA 驱动）后重新查。
+flatpak_vulkan_icds() {
+    local cache="$FLATPAK_DATA/vulkan-icds" key list
+    key="$(flatpak info --show-commit "$FLATPAK_APP_ID" 2>/dev/null) $(flatpak list --runtime --columns=application,branch,active 2>/dev/null |
+        awk '$1 ~ /^org\.freedesktop\.Platform\.GL/ { printf "%s/%s/%s ", $1, $2, $3 }')"
+    if [[ -r "$cache" && "$(head -1 "$cache" 2>/dev/null)" == "$key" ]]; then
+        tail -n +2 "$cache"
+        return 0
+    fi
+    list=$(timeout 20 flatpak run --command=sh "$FLATPAK_APP_ID" -c \
+        'for f in /usr/lib/*/GL/vulkan/icd.d/*.json; do [ -f "$f" ] && echo "$f"; done' 2>/dev/null) || return 1
+    mkdir -p "$FLATPAK_DATA" 2>/dev/null &&
+        printf '%s\n%s\n' "$key" "$list" >"$cache" 2>/dev/null
+    [[ -n "$list" ]] && echo "$list"
 }
 
 # 某个 runtime 分支的库在哪：显式指定 > 包内 > 用户目录。
@@ -456,6 +474,10 @@ qq_runtime_dir() {
 # 系统里有没有可用的 Vulkan 驱动（ICD 声明）。
 vulkan_available() {
     local f
+    if [[ "$QQ_MODE" == flatpak ]]; then
+        [[ -n "$(flatpak_vulkan_icds)" ]]
+        return
+    fi
     local env_files="${VK_DRIVER_FILES:-${VK_ICD_FILENAMES:-}}"
     if [[ -n "$env_files" ]]; then
         local IFS=':'
@@ -474,10 +496,13 @@ vulkan_available() {
 # 部分设备上 Wayland + ANGLE 的 GLES 后端会把屏幕共享画面渲染花，
 # 换用 Vulkan 后端可避开；没有 Vulkan 时可以手动选 swiftshader（软件，慢）。
 angle_mode() {
-    [[ "$QQ_MODE" == flatpak ]] && { echo none; return; }
     case "${QQ_WAYLAND_FIX_ANGLE:-auto}" in
         auto)
-            if vulkan_available && ! angle_vulkan_failed && ! display_on_nvidia; then echo vulkan; else echo none; fi
+            # Flatpak 下 auto 不开 vulkan：实测（KDE 6.7.3 + AMD Van Gogh）拖动 QQ 窗口时，
+            # 其它窗口上会留下闪烁的白线（截图里没有，合成层的问题）。要用就显式设 vulkan。
+            if [[ "$QQ_MODE" == flatpak ]]; then
+                echo none
+            elif vulkan_available && ! angle_vulkan_failed && ! display_on_nvidia; then echo vulkan; else echo none; fi
             ;;
         vulkan | swiftshader) echo "${QQ_WAYLAND_FIX_ANGLE}" ;;
         off | default | none | "") echo none ;;
@@ -525,7 +550,11 @@ display_on_nvidia() {
 angle_fallback_key() {
     local d gpu=unknown ver f
     d=$(display_gpu_dev) && gpu="$(cat "$d/vendor"):$(cat "$d/device")"
-    ver=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' /opt/QQ/resources/app/package.json 2>/dev/null | head -1)
+    if [[ "$QQ_MODE" == flatpak ]]; then
+        ver="flatpak-$(LC_ALL=C LANGUAGE= flatpak info "$FLATPAK_APP_ID" 2>/dev/null | sed -n 's/^ *Version: *//p' | head -1)"
+    else
+        ver=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' /opt/QQ/resources/app/package.json 2>/dev/null | head -1)
+    fi
     if [[ -z "$ver" ]]; then
         for f in /opt/linuxqq-appimage/*.AppImage; do
             [[ -f "$f" ]] && { ver=${f##*/}; break; }
@@ -543,13 +572,22 @@ angle_vulkan_failed() {
 # Chromium/ANGLE 在双显卡下就会走坏路径，观看共享花屏。把 QQ 能看到的 Vulkan 设备
 # 限制到显示 GPU 的 ICD 即可规避。显示在 N 卡、用户自己设过、或没有非 NVIDIA ICD 时都不动。
 restrict_vulkan_icds() {
-    [[ "$QQ_MODE" == flatpak ]] && return 1
     [[ -n "${VK_DRIVER_FILES:-}${VK_ICD_FILENAMES:-}" ]] && return 1
     [[ "$(angle_mode)" == "vulkan" ]] || return 1
     local vendor
     vendor=$(display_gpu_vendor) || return 1
     [[ "$vendor" != "0x10de" ]] || return 1
     local icds=() f
+    if [[ "$QQ_MODE" == flatpak ]]; then
+        # 沙盒里的路径，宿主读不到内容：NVIDIA 的 GL 扩展 ICD 文件名里都带 nvidia
+        while IFS= read -r f; do
+            [[ -n "$f" && "${f##*/}" != *nvidia* ]] && icds+=("$f")
+        done < <(flatpak_vulkan_icds)
+        (( ${#icds[@]} > 0 )) || return 1
+        local IFS=:
+        export VK_DRIVER_FILES="${icds[*]}"
+        return 0
+    fi
     for f in /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json; do
         [[ -f "$f" ]] || continue
         grep -qi nvidia "$f" 2>/dev/null && continue
@@ -595,6 +633,15 @@ watch_angle_vulkan() {
     if process_alive "$qq_pid"; then
         kill -KILL "$qq_pid" 2>/dev/null
         sleep 1
+    fi
+    if [[ "$QQ_MODE" == flatpak ]]; then
+        # 盯的是 flatpak run；沙盒里的 QQ 用 flatpak kill 关，再整个重跑启动器（这次会选默认后端）
+        flatpak kill "$FLATPAK_APP_ID" 2>/dev/null
+        for ((i = 0; i < 50; i++)); do
+            [[ -z "$(flatpak ps --columns=application 2>/dev/null | grep -Fx "$FLATPAK_APP_ID")" ]] && break
+            sleep 0.2
+        done
+        exec "$0" "$@"
     fi
     export LD_PRELOAD="$preload"
     exec "$QQ" --ozone-platform=wayland "$@"
@@ -1123,12 +1170,13 @@ doctor() {
         esac
     fi
     if [[ "$QQ_MODE" == flatpak ]]; then
-        note "屏幕共享：Flatpak 沙盒里不可用，点「屏幕共享」会把 QQ 崩掉"
+        pass "屏幕共享: 沙盒里经 portal + PipeWire 采集（ppapi 等子进程由注入库补上预加载）"
         local sqpid sdisp
         sqpid=$(qq_main_pid)
         sdisp=""
-        [[ -n "$sqpid" ]] && sdisp=$(tr '\0' '\n' < "/proc/$sqpid/environ" 2>/dev/null |
-            sed -n 's/^DISPLAY=//p' | head -1)
+        # QQ 启动后会清空自己的 /proc/<pid>/environ，读不到 DISPLAY：直接看沙盒里的 Xvfb
+        [[ -n "$sqpid" ]] && sdisp=$(pgrep -u "$UID" -a -x Xvfb 2>/dev/null |
+            grep -o ' :[0-9]\+' | head -1 | tr -d ' ')
         if [[ -n "$sdisp" ]]; then
             note "X11: 沙盒内 DISPLAY=$sdisp（Xvfb，不是 XWayland；Flatpak 版的正常形态）"
         else
@@ -1138,12 +1186,13 @@ doctor() {
         [[ -n "${WAYLAND_DISPLAY:-}" ]] && pass "Wayland 会话: $WAYLAND_DISPLAY" || note "WAYLAND_DISPLAY 为空，不在 Wayland 会话里？"
         [[ -n "${DISPLAY:-}" ]] && pass "XWayland: $DISPLAY" || bad "DISPLAY 为空：QQ 的界面与剪贴板仍需要 XWayland"
     fi
-    if [[ "$QQ_MODE" != flatpak ]]; then
     case "$(angle_mode)" in
         vulkan) pass "ANGLE 后端: vulkan（检测到 Vulkan，可规避观看共享花屏）" ;;
         swiftshader) note "ANGLE 后端: swiftshader（软件渲染，较慢，由 QQ_WAYLAND_FIX_ANGLE 指定）" ;;
         none)
-            if [[ "${QQ_WAYLAND_FIX_ANGLE:-auto}" == auto ]] && vulkan_available && angle_vulkan_failed; then
+            if [[ "$QQ_MODE" == flatpak && "${QQ_WAYLAND_FIX_ANGLE:-auto}" == auto ]]; then
+                note "ANGLE 后端: 默认（Flatpak 下 auto 不开 vulkan：有的机器拖动窗口时其它窗口上会出现闪烁白线；观看共享花屏时可设 QQ_WAYLAND_FIX_ANGLE=vulkan 试试）"
+            elif [[ "${QQ_WAYLAND_FIX_ANGLE:-auto}" == auto ]] && vulkan_available && angle_vulkan_failed; then
                 note "ANGLE 后端: 默认（vulkan 在这块显卡上画不出窗口，已自动改用默认后端；QQ 更新后会重新尝试，删除 $(tilde "$ANGLE_FALLBACK") 可立即重试）"
             elif [[ "${QQ_WAYLAND_FIX_ANGLE:-auto}" == auto ]] && vulkan_available && display_on_nvidia; then
                 pass "ANGLE 后端: 默认（显示 GPU 为 NVIDIA，vulkan 后端无法规避观看共享花屏，且可能导致窗口无法显示，故不启用）"
@@ -1152,7 +1201,13 @@ doctor() {
             fi
             ;;
     esac
-    if [[ "$(angle_mode)" == "vulkan" ]] && grep -qli nvidia /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json 2>/dev/null; then
+    local has_nv_icd=0
+    if [[ "$QQ_MODE" == flatpak ]]; then
+        flatpak_vulkan_icds 2>/dev/null | grep -q nvidia && has_nv_icd=1
+    elif grep -qli nvidia /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json 2>/dev/null; then
+        has_nv_icd=1
+    fi
+    if [[ "$(angle_mode)" == "vulkan" ]] && (( has_nv_icd )); then
         local dgv
         dgv=$(display_gpu_vendor 2>/dev/null) || dgv=""
         if [[ "$dgv" == "0x10de" ]]; then
@@ -1160,7 +1215,6 @@ doctor() {
         elif [[ -n "$dgv" ]]; then
             pass "混合显卡: 启动时会自动把 QQ 的 Vulkan 限定到显示 GPU（规避观看共享花屏）"
         fi
-    fi
     fi
 
     echo
@@ -1189,8 +1243,6 @@ doctor() {
         else
             bad "找不到 broadcast-core.so（QQ 版本目录: ${vdir:-?}）"
         fi
-    elif [[ "$QQ_MODE" == flatpak ]]; then
-        note "屏幕共享：Flatpak 沙盒里不可用，跳过采集实现检查"
     else
         grep -aq MonitorCapture_WaylandProc "$bc" \
             && pass "屏幕共享：存在 Wayland 采集线程" \
@@ -1237,9 +1289,8 @@ doctor() {
     else
         pass "桌面环境: $de（$st）"
     fi
-    if [[ "$QQ_MODE" == flatpak ]]; then
-        note "Portal: Flatpak 沙盒里用不上（屏幕共享、截图都不走 portal），跳过"
-    elif command -v busctl >/dev/null 2>&1; then
+    # Flatpak 版用的也是宿主的 portal 后端，检查一样
+    if command -v busctl >/dev/null 2>&1; then
         local psvc pfile pvia pdbus pown pstate pdesc piface ptypes
         psvc=$(pkg_installed xdg-desktop-portal)
         piface=$(portal_interfaces)
@@ -1485,12 +1536,28 @@ if [[ "$QQ_MODE" == flatpak ]]; then
         esac
     done < <(env)
 
-    { echo "=== linuxqq-wayland-fix $VERSION $(date '+%F %T') flatpak $FLATPAK_APP_ID runtime=$branch clipboard=$clip screenshot=$shot inject=$inject border=$border"; } >"$LOG" 2>/dev/null || LOG=/dev/null
+    # ANGLE 后端与混合显卡：和原生一样（见 angle_mode / restrict_vulkan_icds），只是 Vulkan 驱动
+    # 来自沙盒里的 GL 扩展；VK_DRIVER_FILES 写的是沙盒内路径。
+    angle_arg=()
+    case "$(angle_mode)" in
+        vulkan) angle_arg=(--use-angle=vulkan) ;;
+        swiftshader) angle_arg=(--use-angle=swiftshader) ;;
+    esac
+    icd_note="默认"
+    if restrict_vulkan_icds; then
+        envs+=("--env=VK_DRIVER_FILES=$VK_DRIVER_FILES")
+        icd_note="${VK_DRIVER_FILES##*/}"
+        icd_note="${icd_note%_icd*.json}"
+    fi
+    { echo "=== linuxqq-wayland-fix $VERSION $(date '+%F %T') flatpak $FLATPAK_APP_ID runtime=$branch angle=$(angle_mode) icd=$icd_note clipboard=$clip screenshot=$shot inject=$inject border=$border"; } >"$LOG" 2>/dev/null || LOG=/dev/null
+    if [[ "${angle_arg[*]}" == --use-angle=vulkan && "${QQ_WAYLAND_FIX_ANGLE:-auto}" == auto && "$LOG" != /dev/null ]]; then
+        ( watch_angle_vulkan "$$" "$@" </dev/null >>"$LOG" 2>&1 & )
+    fi
     # 清理进程盯着本进程（exec 成 flatpak run，QQ 退出时结束）；双重 fork，不做 QQ 的子进程
     if [[ "$shot" == on && -n "${host_helper:-}" ]]; then
         ( "$host_helper" cleanup "$shot_spool" "$$" </dev/null >>"$LOG" 2>&1 & )
     fi
-    exec flatpak run "${envs[@]}" "$FLATPAK_APP_ID" --ozone-platform=wayland "$@" >>"$LOG" 2>&1
+    exec flatpak run "${envs[@]}" "$FLATPAK_APP_ID" --ozone-platform=wayland "${angle_arg[@]}" "$@" >>"$LOG" 2>&1
 fi
 
 # 记下启动器改动之前的环境，QQ 专用的 xdg-open（$LIBDIR/bin）打开链接、文件前会恢复它，
