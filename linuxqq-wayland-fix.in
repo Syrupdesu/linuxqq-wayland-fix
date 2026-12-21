@@ -112,8 +112,8 @@ flatpak_installed() {
 # app 用的 runtime 分支（如 26.08），拿不到时输出空。
 flatpak_runtime_branch() {
     local r
-    r=$(flatpak info "$FLATPAK_APP_ID" 2>/dev/null |
-        sed -n 's/^ *Runtime: *//p' | head -1)
+    # --show-runtime 与语言无关（普通输出的字段名会被翻译，中文下是「运行时：」）
+    r=$(flatpak info --show-runtime "$FLATPAK_APP_ID" 2>/dev/null | head -1)
     echo "${r##*/}"
 }
 
@@ -197,15 +197,14 @@ flatpak_prepare_libs() {
         fi
     fi
     dst=$(flatpak_data_dir "$branch")
-    if [[ -f "$dst/.version" && "$(cat "$dst/.version" 2>/dev/null)" == "$VERSION" ]] &&
-        [[ -r "$dst/libqq-wl-portal.so" ]]; then
-        [[ -r "$dst/libqq-clipbridge.so" ]] || cp -f "$src/libqq-clipbridge.so" "$dst/" 2>/dev/null
-        return 0
-    fi
     mkdir -p "$dst" || return 1
+    # 按内容比较：库包换了但版本号没变（自己编译、同版本重打包）时也要更新。
+    # 先复制到临时名再改名：QQ 正在运行时直接覆盖会改到它已经映射的库。
     for f in libqq-wl-portal.so libqq-clipbridge.so libqq-borderfix.so \
         libqq-screenshot.so qq-screenshot-helper runtime; do
-        [[ -e "$src/$f" ]] && cp -f "$src/$f" "$dst/$f"
+        [[ -e "$src/$f" ]] || continue
+        cmp -s "$src/$f" "$dst/$f" && continue
+        cp -f "$src/$f" "$dst/.$f.new" && mv -f "$dst/.$f.new" "$dst/$f"
     done
     [[ -r "$dst/libqq-wl-portal.so" ]] || return 1
     echo "$VERSION" >"$dst/.version" 2>/dev/null
@@ -304,7 +303,7 @@ pkg_own() {
 qq_installed() {
     local out exe fv fb
     if [[ "$QQ_MODE" == flatpak ]]; then
-        fv=$(flatpak info "$FLATPAK_APP_ID" 2>/dev/null | sed -n 's/^ *Version: *//p' | head -1)
+        fv=$(LC_ALL=C LANGUAGE= flatpak info "$FLATPAK_APP_ID" 2>/dev/null | sed -n 's/^ *Version: *//p' | head -1)
         fb=$(flatpak_runtime_branch)
         echo "Flatpak $FLATPAK_APP_ID ${fv:-?}（runtime ${fb:-?}）"
         return
