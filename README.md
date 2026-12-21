@@ -269,6 +269,27 @@ linuxqq-wayland-fix uninstall   # 恢复原样
 
 用 Gear Lever、AppImageLauncher 管理的 QQ AppImage，快捷方式本来就在 `~/.local/share/applications/` 里，`install` 会就地改写它（原文件备份，`uninstall` 还原），改成通过修复版启动那个 AppImage，Gear Lever 里照样能看到和更新 QQ；用它们更新 QQ 后快捷方式会被重写，再运行一次 `install`。没装 `linuxqq` 时，「QQ（Wayland修复版）」也会从这些快捷方式里找到 AppImage；手动放的 AppImage 用 `QQ_WAYLAND_FIX_QQ=/path/to/QQ.AppImage` 指定。
 
+KDE 上想让 QQ 主窗口用和其它软件一样的系统标题栏：
+
+```
+linuxqq-wayland-fix titlebar on    # 写一条 KWin 窗口规则，主窗口里 QQ 自带的最小化/最大化/关闭按钮会隐藏
+linuxqq-wayland-fix titlebar off   # 恢复
+```
+
+重开 QQ 后生效。只有主窗口（标题是「QQ」的那个）会换：QQ 的窗口是从窗口池里取的，建窗时还不知道用途，
+单独的聊天窗口、图片查看器等仍是 QQ 自己的样子。
+
+QQ 会把聊天里出现过的图片、视频、表情全部下载下来，而且从不删除，用久了会占好几个 GB。可以让它自动清理：
+
+```
+linuxqq-wayland-fix cache-clean 90   # 启动 QQ 时自动删 90 天前的（每天至多一次）
+linuxqq-wayland-fix cache-clean now  # 立即清理一次
+linuxqq-wayland-fix cache-clean off  # 关闭
+```
+
+只删 `nt_data/` 里的 `Pic`、`Video`、`Emoji/emoji-recv`（收到的表情）和 7 天前的日志；聊天记录（`nt_db`）、
+收藏的表情、收到的文件、语音都不碰。删掉的图片在聊天里往回翻时会重新下载，服务器上已经过期的就看不到了。
+
 ## 已知问题或解决办法
 
 - 使用 Easy Effects 时，需在它的输入和输入排除名单里都加上 `TRAE`，否则 QQ 一开共享就会崩；

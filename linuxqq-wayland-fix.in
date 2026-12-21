@@ -8,6 +8,8 @@
 #   linuxqq-wayland-fix install          覆盖原生 QQ 快捷方式（原来的「QQ」改为启动修复版，隐藏「QQ（Wayland修复版）」）
 #   linuxqq-wayland-fix uninstall        取消覆盖，恢复原生 QQ 快捷方式
 #   linuxqq-wayland-fix titlebar on|off  KDE：QQ 主窗口改用系统标题栏（写一条 KWin 窗口规则）
+#   linuxqq-wayland-fix cache-clean <天数>|off|now
+#                                        自动清理 QQ 的旧图片、视频、收到的表情和日志（不碰聊天记录）
 #
 # 环境变量：
 #   QQ_WAYLAND_FIX_QQ         QQ 的启动命令（默认先找 PATH 里的 linuxqq，再找 /opt/QQ/qq）
@@ -1488,6 +1490,91 @@ titlebar_cmd() {
     fi
 }
 
+# 媒体缓存清理：QQ 把聊天里出现过的图片、视频、表情全部下载到 nt_qq_<账号>/nt_data/ 下，从不删除。
+# 只删超过 N 天的：Pic、Video、Emoji/emoji-recv（收到的表情）里的文件，以及 7 天前的 log/*.qqxlog。
+# 不碰 nt_db（聊天记录）、收藏的表情（personal_emoji）、自带表情包、File（收到的文件）、Ptt（语音）。
+# 删掉的图片在聊天里往回翻时 QQ 会重新下载；服务器上已过期的就显示不出来。
+# 天数存在配置文件里；启动 QQ 时每天至多后台跑一次，结果记在 stamp 文件里。
+CACHE_CLEAN_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/linuxqq-wayland-fix/cache-clean-days"
+CACHE_CLEAN_STAMP="${XDG_CACHE_HOME:-$HOME/.cache}/linuxqq-wayland-fix/cache-clean.last"
+CACHE_CLEAN_MIN_DAYS=7
+
+cache_clean_days() {
+    local d
+    [[ -r "$CACHE_CLEAN_CONF" ]] || return 1
+    read -r d < "$CACHE_CLEAN_CONF" || return 1
+    [[ "$d" =~ ^[0-9]+$ ]] && (( 10#$d >= CACHE_CLEAN_MIN_DAYS )) || return 1
+    echo $((10#$d))
+}
+
+# 原生和 Flatpak 的 QQ 数据目录里每个账号的 nt_data
+qq_nt_data_dirs() {
+    local root u
+    for root in "${XDG_CONFIG_HOME:-$HOME/.config}/QQ" "$HOME/.var/app/$FLATPAK_APP_ID/config/QQ"; do
+        for u in "$root"/nt_qq_*/nt_data; do
+            [[ -d "$u" && ! -L "$u" ]] && echo "$u"
+        done
+    done
+}
+
+cache_clean_run() {
+    local days="$1" u d n=0 bytes=0 out
+    while IFS= read -r u; do
+        for d in Pic Video Emoji/emoji-recv; do
+            [[ -d "$u/$d" && ! -L "$u/$d" ]] || continue
+            out=$(find "$u/$d" -xdev -type f -mtime +"$days" -printf '%s\n' -delete 2>/dev/null \
+                  | awk '{s += $1; n++} END {print n + 0, s + 0}')
+            n=$((n + ${out% *})); bytes=$((bytes + ${out#* }))
+            find "$u/$d" -xdev -mindepth 1 -type d -empty -delete 2>/dev/null
+        done
+        if [[ -d "$u/log" && ! -L "$u/log" ]]; then
+            out=$(find "$u/log" -xdev -maxdepth 1 -type f -name '*.qqxlog' -mtime +7 -printf '%s\n' -delete 2>/dev/null \
+                  | awk '{s += $1; n++} END {print n + 0, s + 0}')
+            n=$((n + ${out% *})); bytes=$((bytes + ${out#* }))
+        fi
+    done < <(qq_nt_data_dirs)
+    mkdir -p "${CACHE_CLEAN_STAMP%/*}" 2>/dev/null
+    out="$(date '+%F %T') 保留 $days 天：删除 $n 个文件，释放 $((bytes / 1048576)) MB"
+    echo "$out" > "$CACHE_CLEAN_STAMP" 2>/dev/null
+    echo "$out"
+}
+
+# 启动 QQ 时调用：开了清理且距上次超过一天，就在后台低优先级跑一次
+cache_clean_maybe() {
+    local days
+    days=$(cache_clean_days) || return 0
+    [[ -n "$(find "$CACHE_CLEAN_STAMP" -mmin -1440 2>/dev/null)" ]] && return 0
+    ( nice -n 19 ionice -c 3 "$0" cache-clean now >/dev/null 2>&1 & ) 2>/dev/null
+}
+
+cache_clean_cmd() {
+    local days
+    case "${1:-}" in
+        off)
+            rm -f "$CACHE_CLEAN_CONF"
+            echo "✓ 已关闭自动清理"
+            ;;
+        now)
+            days=$(cache_clean_days) || { echo "自动清理没开：先运行 linuxqq-wayland-fix cache-clean <天数>" >&2; return 1; }
+            cache_clean_run "$days"
+            ;;
+        '' | status)
+            if days=$(cache_clean_days); then echo "自动清理：开，保留 $days 天"; else echo "自动清理：关"; fi
+            [[ -r "$CACHE_CLEAN_STAMP" ]] && echo "上次：$(cat "$CACHE_CLEAN_STAMP")"
+            echo "用法：linuxqq-wayland-fix cache-clean <天数>|off|now"
+            ;;
+        *)
+            if [[ ! "$1" =~ ^[0-9]+$ ]] || (( 10#$1 < CACHE_CLEAN_MIN_DAYS )); then
+                echo "linuxqq-wayland-fix: 天数要是不小于 $CACHE_CLEAN_MIN_DAYS 的整数" >&2
+                return 1
+            fi
+            mkdir -p "${CACHE_CLEAN_CONF%/*}" && echo $((10#$1)) > "$CACHE_CLEAN_CONF" || return 1
+            echo "✓ 启动 QQ 时自动清理 $((10#$1)) 天前的图片、视频、收到的表情（每天至多一次；不碰聊天记录）"
+            echo "  立即清理一次：linuxqq-wayland-fix cache-clean now"
+            ;;
+    esac
+}
+
 QQ_MODE=$(detect_mode)
 if [[ "$QQ_MODE" == flatpak ]]; then
     # Flatpak 版 QQ 的崩溃记录在它自己的 XDG_CONFIG_HOME 下
@@ -1500,6 +1587,7 @@ case "${1:-}" in
     install) install_desktop; exit $? ;;
     uninstall) uninstall_desktop; exit $? ;;
     titlebar) titlebar_cmd "${2:-}"; exit $? ;;
+    cache-clean) cache_clean_cmd "${2:-}"; exit $? ;;
     --help|-h) sed -n '2,/^[^#]/s/^# \{0,1\}//p' "$0"; exit 0 ;;
 esac
 
@@ -1517,6 +1605,7 @@ fi
 
 keep_crash_records
 [[ -z "${QQ_NATIVE_TITLEBAR+x}" ]] && titlebar_rule_on && export QQ_NATIVE_TITLEBAR=1
+cache_clean_maybe
 
 if [[ "$QQ_MODE" == flatpak ]]; then
     branch=$(flatpak_runtime_branch)
