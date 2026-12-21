@@ -7,6 +7,7 @@
 #   linuxqq-wayland-fix --version
 #   linuxqq-wayland-fix install          覆盖原生 QQ 快捷方式（原来的「QQ」改为启动修复版，隐藏「QQ（Wayland修复版）」）
 #   linuxqq-wayland-fix uninstall        取消覆盖，恢复原生 QQ 快捷方式
+#   linuxqq-wayland-fix titlebar on|off  KDE：QQ 主窗口改用系统标题栏（写一条 KWin 窗口规则）
 #
 # 环境变量：
 #   QQ_WAYLAND_FIX_QQ         QQ 的启动命令（默认先找 PATH 里的 linuxqq，再找 /opt/QQ/qq）
@@ -32,6 +33,7 @@
 #   QQ_LINKCARD_DISABLE=1     关闭链接预览卡片
 #   QQ_KICKBLOCK_DISABLE=1    关闭群成员右键「移出本群并拉黑」菜单项
 #   QQ_WINRESIZE_DISABLE=1    关闭内置浏览器/频道窗口的子视图尺寸修复（排查问题用）
+#   QQ_NATIVE_TITLEBAR=0|1    主窗口里隐藏 QQ 自带的最小化/最大化/关闭按钮（默认：有 titlebar 规则时开）
 #   QQ_SHAREBAR_DISABLE=1     关闭屏幕共享工具栏的开窗尺寸修复（工具栏照旧按收起态的尺寸开窗，位置偏右）
 #   QQ_LINKCARD_FETCH         链接卡片的数据由谁抓：known（默认，内置名单里的大站本机抓，其余交给腾讯的解析服务）|
 #                             all（所有公网站点都本机抓，发链接的人能借此拿到你的 IP）| tencent（只用腾讯的，本机不访问链接）
@@ -1426,6 +1428,66 @@ doctor() {
     [[ $fail -eq 0 ]]
 }
 
+# 系统标题栏：KDE 上用 KWin 窗口规则给 QQ 主窗口（标题正好是「QQ」的普通窗口）强制加系统边框。
+# QQ 的窗口是从窗口池里取的，建窗时不知道用途，Electron 也不能事后加边框，所以只能交给 KWin。
+# 规则在 ~/.config/kwinrulesrc 里，组名固定；QQ 自带的那组按钮由 inject/nativetitle.cjs 隐藏。
+TITLEBAR_RULE=linuxqq-wayland-fix-titlebar
+
+titlebar_rule_on() {
+    command -v kreadconfig6 >/dev/null 2>&1 || return 1
+    [[ "$(kreadconfig6 --file kwinrulesrc --group "$TITLEBAR_RULE" --key wmclass 2>/dev/null)" == QQ ]]
+}
+
+kwin_reconfigure() {
+    if command -v qdbus6 >/dev/null 2>&1; then
+        qdbus6 org.kde.KWin /KWin reconfigure >/dev/null 2>&1
+    else
+        dbus-send --session --type=method_call --dest=org.kde.KWin /KWin org.kde.KWin.reconfigure >/dev/null 2>&1
+    fi
+}
+
+titlebar_cmd() {
+    local rules list=() r new=() k
+    if ! command -v kwriteconfig6 >/dev/null 2>&1 || ! command -v kreadconfig6 >/dev/null 2>&1; then
+        echo "linuxqq-wayland-fix: 系统标题栏只支持 KDE Plasma 6（找不到 kwriteconfig6）" >&2
+        return 1
+    fi
+    rules=$(kreadconfig6 --file kwinrulesrc --group General --key rules)
+    IFS=, read -ra list <<< "$rules"
+    for r in "${list[@]}"; do [[ -n "$r" && "$r" != "$TITLEBAR_RULE" ]] && new+=("$r"); done
+    case "${1:-}" in
+        on)
+            local kv=(Description "QQ 主窗口用系统标题栏（linuxqq-wayland-fix）"
+                      wmclass QQ wmclassmatch 1 title QQ titlematch 1 types 1
+                      noborder false noborderrule 2)
+            for ((k = 0; k < ${#kv[@]}; k += 2)); do
+                kwriteconfig6 --file kwinrulesrc --group "$TITLEBAR_RULE" --key "${kv[k]}" "${kv[k+1]}"
+            done
+            new+=("$TITLEBAR_RULE")
+            ;;
+        off)
+            for k in Description wmclass wmclassmatch title titlematch types noborder noborderrule; do
+                kwriteconfig6 --file kwinrulesrc --group "$TITLEBAR_RULE" --key "$k" --delete
+            done
+            ;;
+        *)
+            if titlebar_rule_on; then echo "系统标题栏：开"; else echo "系统标题栏：关"; fi
+            echo "用法：linuxqq-wayland-fix titlebar on|off"
+            return 0
+            ;;
+    esac
+    local IFS=,
+    kwriteconfig6 --file kwinrulesrc --group General --key rules "${new[*]}"
+    kwriteconfig6 --file kwinrulesrc --group General --key count "${#new[@]}"
+    unset IFS
+    kwin_reconfigure
+    if [[ "$1" == on ]]; then
+        echo "✓ QQ 主窗口改用系统标题栏（重开 QQ 后生效；恢复：linuxqq-wayland-fix titlebar off）"
+    else
+        echo "✓ 已恢复 QQ 自己的标题栏（重开 QQ 后生效）"
+    fi
+}
+
 QQ_MODE=$(detect_mode)
 if [[ "$QQ_MODE" == flatpak ]]; then
     # Flatpak 版 QQ 的崩溃记录在它自己的 XDG_CONFIG_HOME 下
@@ -1437,6 +1499,7 @@ case "${1:-}" in
     --version) echo "linuxqq-wayland-fix $VERSION"; exit 0 ;;
     install) install_desktop; exit $? ;;
     uninstall) uninstall_desktop; exit $? ;;
+    titlebar) titlebar_cmd "${2:-}"; exit $? ;;
     --help|-h) sed -n '2,/^[^#]/s/^# \{0,1\}//p' "$0"; exit 0 ;;
 esac
 
@@ -1453,6 +1516,7 @@ if [[ "$QQ_MODE" != flatpak ]]; then
 fi
 
 keep_crash_records
+[[ -z "${QQ_NATIVE_TITLEBAR+x}" ]] && titlebar_rule_on && export QQ_NATIVE_TITLEBAR=1
 
 if [[ "$QQ_MODE" == flatpak ]]; then
     branch=$(flatpak_runtime_branch)
