@@ -1470,3 +1470,192 @@ static void geometry_fix_init(void)
         (long)getpid(), (unsigned long)((uintptr_t)s.stub - s.base));
 }
 #endif
+
+/* ---------- 6. Flatpak：把注入库带进 zypak 不管的子进程 ---------- */
+
+/*
+ * Flatpak 版 QQ 由 zypak 启动，注入库经 ZYPAK_LD_PRELOAD 进到主进程。但主进程起来以后
+ * 环境里的 LD_PRELOAD 就被清掉了，zypak 只给走 chrome-sandbox 的子进程（沙盒 zygote →
+ * 渲染进程）补回预加载；Chromium 直接 execvp 自己的那些子进程（--no-zygote-sandbox 的
+ * zygote、NetworkService）什么都拿不到。GPU 进程和 ppapi 进程（broadcast-core 在里面采集）
+ * 都是从无沙盒 zygote 派生的，于是屏幕共享修复进不去，采集退回 X11，在 Xvfb 上崩溃。
+ *
+ * 原生 QQ 的 LD_PRELOAD 会一直传给所有子进程，这里就是在 Flatpak 下补上同样的行为：
+ * Chromium 执行 QQ 自己（参数里有 --type=）时，把本工具的库补进 LD_PRELOAD。
+ * 这发生在 fork 之后、exec 之前的子进程里，不能 malloc（父进程别的线程可能拿着 malloc 锁），
+ * 所以新环境用静态缓冲区拼，直接替换 environ。
+ */
+extern char **environ;
+
+#define FP_MAX_ENV 2048
+static char fp_preload[8192];      /* "LD_PRELOAD=<本工具的库>"，非 Flatpak 时为空 */
+static char *fp_env[FP_MAX_ENV];
+
+__attribute__((constructor))
+static void flatpak_preload_init(void)
+{
+    const char *lp, *p;
+    size_t n;
+
+    if (access("/.flatpak-info", F_OK) || qqwl_flag("QQ_WL_FLATPAK_CHILD_PRELOAD_DISABLE"))
+        return;
+    lp = lookup_env("LD_PRELOAD");
+    if (!lp)
+        return;
+    n = (size_t)snprintf(fp_preload, sizeof fp_preload, "LD_PRELOAD=");
+    for (p = lp; *p;) {
+        size_t len = strcspn(p, ": ");
+        /* 只带本工具的库：zypak 自己的 host 库只属于主进程 */
+        if (len && memmem(p, len, "/linuxqq-wayland-fix/", 21) &&
+            n + len + 2 < sizeof fp_preload) {
+            if (fp_preload[n - 1] != '=')
+                fp_preload[n++] = ':';
+            memcpy(fp_preload + n, p, len);
+            n += len;
+            fp_preload[n] = '\0';
+        }
+        p += len;
+        p += strspn(p, ": ");
+    }
+    if (fp_preload[n - 1] == '=') {
+        fp_preload[0] = '\0';
+        return;
+    }
+    {
+        char buf[256];
+        int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+        ssize_t r = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1;
+        const char *type = NULL;
+
+        if (fd >= 0)
+            close(fd);
+        if (r > 0) {
+            buf[r] = '\0';
+            for (const char *a = buf; a < buf + r; a += strlen(a) + 1)
+                if (!strncmp(a, "--type=", 7)) {
+                    type = a + 7;
+                    break;
+                }
+        }
+        if (type)   /* 主进程没有 --type=，不打 */
+            LOG("flatpak: injected into %s child", (long)getpid(), type);
+    }
+}
+
+static int fp_wants_preload(const char *file, char *const argv[])
+{
+    const char *base;
+
+    if (!fp_preload[0] || !file || !argv)
+        return 0;
+    base = strrchr(file, '/');
+    base = base ? base + 1 : file;
+    if (strcmp(base, "qq") && strcmp(file, "/proc/self/exe"))
+        return 0;
+    for (size_t i = 1; argv[i]; i++)
+        if (!strncmp(argv[i], "--type=", 7))
+            return 1;
+    return 0;
+}
+
+/* 拼新环境：去掉原有的 LD_PRELOAD，换成 fp_preload。成功返回 1。 */
+static int fp_build_env(void)
+{
+    size_t n = 0;
+
+    for (char **e = environ; e && *e; e++) {
+        if (!strncmp(*e, "LD_PRELOAD=", 11))
+            continue;
+        if (n + 2 >= FP_MAX_ENV)
+            return 0;
+        fp_env[n++] = *e;
+    }
+    fp_env[n++] = fp_preload;
+    fp_env[n] = NULL;
+    environ = fp_env;
+    return 1;
+}
+
+static void *fp_next(const char *name)
+{
+    void *(*real_dlsym)(void *, const char *) =
+        (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
+    if (!real_dlsym)
+        real_dlsym = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
+    return real_dlsym ? real_dlsym(RTLD_NEXT, name) : NULL;
+}
+
+int execvp(const char *file, char *const argv[])
+{
+    static int (*next)(const char *, char *const[]);
+
+    if (!next)
+        next = (int (*)(const char *, char *const[]))fp_next("execvp");
+    if (!next) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (fp_wants_preload(file, argv))
+        fp_build_env();
+    return next(file, argv);
+}
+
+int execv(const char *path, char *const argv[])
+{
+    static int (*next)(const char *, char *const[]);
+
+    if (!next)
+        next = (int (*)(const char *, char *const[]))fp_next("execv");
+    if (!next) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (fp_wants_preload(path, argv))
+        fp_build_env();
+    return next(path, argv);
+}
+
+/*
+ * Flatpak 的 Xvfb 上没有窗口管理器，_NET_CLIENT_LIST 这类由窗口管理器创建的 atom 都不存在。
+ * QQ 点「屏幕共享」时主进程枚举窗口，用 XInternAtom(..., only_if_exists=True) 取 atom，
+ * 拿到 0（None）不检查就去 XGetProperty，X 报 BadAtom，随后段错误。
+ * 原生 XWayland 上这些 atom 早由合成器/窗口管理器建好。这里在 Flatpak 下改成「不存在就创建」：
+ * 之后 GetProperty 得到的是「属性不存在」，QQ 按没有窗口处理。
+ * 本库不链接 libX11：类型按 Xlib 的 ABI 写（Atom 是 unsigned long，Bool 是 int）。
+ */
+static int fp_in_flatpak(void)
+{
+    static int state = -1;
+
+    if (state < 0)
+        state = !access("/.flatpak-info", F_OK) && !qqwl_flag("QQ_WL_FLATPAK_ATOM_FIX_DISABLE");
+    return state;
+}
+
+unsigned long XInternAtom(void *dpy, const char *name, int only_if_exists)
+{
+    static unsigned long (*next)(void *, const char *, int);
+    unsigned long atom;
+
+    if (!next)
+        next = (unsigned long (*)(void *, const char *, int))fp_next("XInternAtom");
+    if (!next)
+        return 0;
+    atom = next(dpy, name, only_if_exists);
+    if (!atom && only_if_exists && fp_in_flatpak())
+        atom = next(dpy, name, 0);
+    return atom;
+}
+
+int XInternAtoms(void *dpy, char **names, int count, int only_if_exists, unsigned long *atoms)
+{
+    static int (*next)(void *, char **, int, int, unsigned long *);
+
+    if (!next)
+        next = (int (*)(void *, char **, int, int, unsigned long *))fp_next("XInternAtoms");
+    if (!next)
+        return 0;
+    if (only_if_exists && fp_in_flatpak())
+        only_if_exists = 0;
+    return next(dpy, names, count, only_if_exists, atoms);
+}
