@@ -44,8 +44,8 @@
 #
 # Flatpak 版 QQ（com.qq.QQ）跑在沙盒里：不装任何 flatpak override，库放在 QQ 自己的
 # ~/.var/app/com.qq.QQ/data/linuxqq-wayland-fix/<runtime>/ 下，靠 --env 注入。
-# 沙盒内只有 Xvfb（没有 XWayland），所以屏幕共享、截图都不可用（点共享会崩），
-# 只注入剪贴板修复和通话相关的库；剪贴板在 KDE 上默认开启（Xvfb 与 KWin 的 XWayland 同步不冲突）。
+# 沙盒内只有 Xvfb（没有 XWayland），由此带来的问题在库里处理（子进程补注入、补建 atom、
+# 截图按 Wayland 布局走 portal），功能与原生一致；不需要给沙盒加任何权限。
 
 set -u
 

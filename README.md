@@ -231,20 +231,19 @@ linuxqq-wayland-fix --doctor
 自己编译：`packaging/flatpak/build.sh 26.08`（会进 `org.freedesktop.Sdk//26.08`；
 机器上只有旧一代 SDK 时用 `QQWL_SDK_BRANCH=25.08`）。
 
-限制：
+功能和原生版一致：屏幕共享、剪贴板、截图、共享边框和提示条隐藏、语音消息、闪传卡片、
+图片文件预览、链接卡片等都可用（KDE 6.7.3 + com.qq.QQ 3.2.36 实测）。和原生不同的地方：
 
-- **屏幕共享、截图不可用**。采集代码 `broadcast-core.so` 跑在 Chromium 的 ppapi 子进程里，
-  zypak 启动时会清掉 `LD_PRELOAD`，注入库能不能一起进到这些子进程并不确定；进不去时采集退回 X11。
-  沙盒里没有 XWayland，QQ 自己用 Xvfb（`DISPLAY=:99`，1280×1024 的假屏，而且没有窗口管理器），
-  采集库枚举窗口时会撞到无效的 X atom（`BadAtom` / `X_GetProperty`），
-  **点「屏幕共享」会直接把 QQ 崩掉**。所以 Flatpak 版别点共享。
-  截图也拿不到真实输出（真实输出是 1280×800 的 Wayland），默认不注入截图库，
-  `QQ_WAYLAND_FIX_FLATPAK_SCREENSHOT=1` 只用于防闪退，画面仍不可用。
-- **剪贴板**正常工作：Flatpak + KDE 下修复默认开启（和原生相反），QQ 的 X11 剪贴板在 Xvfb 上，
-  KWin 的 XWayland 同步看不到它，不注入就完全不能和外面互贴。
-- 共享边框、提示条隐藏不做：`libqq-borderfix.so` 不注入（它修的都是共享/截图相关的窗口，
-  这两个功能在 Flatpak 下本来就用不上）。
-- ANGLE/Vulkan 自动回退、混合显卡规避在沙盒里不做（宿主 ICD 路径在沙盒内无效）。
+- **截图**走 Screenshot portal（沙盒里调不到 KWin 的 ScreenShot2），第一次截图时桌面可能
+  询问是否允许。portal 会把截图存进 `~/Pictures`，沙盒里删不掉，启动器会在沙盒外起一个
+  清理进程，只删 QQ 刚通过 portal 拿到的那张。多显示器时截逻辑坐标原点那块，
+  `QQ_SCREENSHOT_OUTPUT=<输出名>` 可以指定。
+- **剪贴板**在 KDE 上也默认开启（和原生相反）：沙盒里 QQ 的 X11 是 Xvfb，KWin 同步不到它。
+- **ANGLE**：`auto` 不开 vulkan。实测有的机器开着时拖动 QQ 窗口，其它窗口上会出现闪烁的
+  白线；观看共享花屏时可以设 `QQ_WAYLAND_FIX_ANGLE=vulkan` 试试，混合显卡规避和失败
+  自动回退照样生效。
+- 共享时 QQ 自己的选窗里只有一个黑色的「桌面1」，随便选，真正的选择在随后弹出的
+  桌面选择框里（原生版也一样）。
 - Flathub 换 runtime 分支（比如 27.08）后要换成对应分支的库，`--doctor` 会检查。
 
 [Releases]: https://github.com/SHORiN-KiWATA/linuxqq-wayland-fix/releases
