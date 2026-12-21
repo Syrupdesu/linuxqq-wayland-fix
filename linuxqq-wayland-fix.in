@@ -200,11 +200,16 @@ flatpak_prepare_libs() {
     mkdir -p "$dst" || return 1
     # 按内容比较：库包换了但版本号没变（自己编译、同版本重打包）时也要更新。
     # 先复制到临时名再改名：QQ 正在运行时直接覆盖会改到它已经映射的库。
-    for f in libqq-wl-portal.so libqq-clipbridge.so libqq-borderfix.so \
-        libqq-screenshot.so qq-screenshot-helper runtime; do
+    local files=(libqq-wl-portal.so libqq-clipbridge.so libqq-borderfix.so libqq-inject.so
+        libqq-screenshot.so qq-screenshot-helper qq-ptt-decode runtime)
+    if [[ -d "$src/inject" ]]; then
+        mkdir -p "$dst/inject" || return 1
+        for f in "$src"/inject/*; do files+=("inject/${f##*/}"); done
+    fi
+    for f in "${files[@]}"; do
         [[ -e "$src/$f" ]] || continue
         cmp -s "$src/$f" "$dst/$f" && continue
-        cp -f "$src/$f" "$dst/.$f.new" && mv -f "$dst/.$f.new" "$dst/$f"
+        cp -f "$src/$f" "$dst/$f.new" && mv -f "$dst/$f.new" "$dst/$f"
     done
     [[ -r "$dst/libqq-wl-portal.so" ]] || return 1
     echo "$VERSION" >"$dst/.version" 2>/dev/null
@@ -1041,7 +1046,16 @@ doctor() {
         fi
     fi
     if [[ "$QQ_MODE" == flatpak ]]; then
-        note "窗口修补、语音消息、闪传卡片、图片文件预览、链接卡片等注入功能：Flatpak 版尚未移植"
+        local fjs; fjs=$(flatpak_data_dir "$(flatpak_runtime_branch)")
+        if [[ -n "${QQ_WAYLAND_FIX_INJECT_DISABLE:-}" && "${QQ_WAYLAND_FIX_INJECT_DISABLE}" != 0 ]]; then
+            note "注入功能（语音消息、闪传卡片、图片预览、链接卡片、共享工具栏尺寸等）: 已由 QQ_WAYLAND_FIX_INJECT_DISABLE 关闭"
+        elif [[ -r "$fjs/libqq-inject.so" && -r "$fjs/inject/main.cjs" ]]; then
+            pass "注入功能（语音消息、闪传卡片、图片预览、链接卡片、共享工具栏尺寸等）: 已启用（$fjs/inject）"
+            [[ -x "$fjs/qq-ptt-decode" ]] || note "  └ 缺 qq-ptt-decode，语音消息播放/发送不可用"
+        else
+            note "注入功能: 库包里没有 libqq-inject.so 或 inject/（旧版库包），语音消息、闪传卡片等不可用"
+        fi
+        note "窗口修补（libqq-borderfix.so）: Flatpak 下暂不注入"
     else
         [[ -r "$BORDERFIX_LIB" ]] && pass "窗口修补（共享边框/截图覆盖层）: $BORDERFIX_LIB" || note "找不到 $BORDERFIX_LIB（共享边框会变成窗口、截图覆盖层不平铺）"
         if ptt_enabled; then
@@ -1414,6 +1428,14 @@ if [[ "$QQ_MODE" == flatpak ]]; then
         preload="$preload:$fdir/libqq-screenshot.so"
         shot=on
     fi
+    # JS 注入层：和原生一样由 libqq-inject.so 把主进程入口换成 inject/main.cjs。
+    # 各功能自己的 QQ_*_DISABLE 开关由下面的循环原样传进沙盒，入口据此跳过。
+    inject=off
+    if [[ -z "${QQ_WAYLAND_FIX_INJECT_DISABLE:-}" || "${QQ_WAYLAND_FIX_INJECT_DISABLE}" == 0 ]] &&
+        [[ -r "$fdir/libqq-inject.so" && -r "$fdir/inject/main.cjs" ]]; then
+        preload="$preload:$fdir/libqq-inject.so"
+        inject=on
+    fi
     envs=(
         "--env=ZYPAK_LD_PRELOAD=$preload"
         "--env=XDG_SESSION_TYPE=x11"
@@ -1424,6 +1446,10 @@ if [[ "$QQ_MODE" == flatpak ]]; then
     else
         envs+=("--env=QQ_SCREENSHOT_FIX_DISABLE=1")
     fi
+    if [[ "$inject" == on ]]; then
+        envs+=("--env=QQ_WAYLAND_FIX_INJECT=$fdir/inject/main.cjs")
+        [[ -x "$fdir/qq-ptt-decode" ]] || envs+=("--env=QQ_PTT_FIX_DISABLE=1")
+    fi
     # 用户自己设的 QQ_* 调试开关：沙盒不继承宿主环境，要显式传进去
     while IFS='=' read -r k v; do
         case "$k" in
@@ -1432,7 +1458,7 @@ if [[ "$QQ_MODE" == flatpak ]]; then
         esac
     done < <(env)
 
-    { echo "=== linuxqq-wayland-fix $VERSION $(date '+%F %T') flatpak $FLATPAK_APP_ID runtime=$branch clipboard=$clip screenshot=$shot"; } >"$LOG" 2>/dev/null || LOG=/dev/null
+    { echo "=== linuxqq-wayland-fix $VERSION $(date '+%F %T') flatpak $FLATPAK_APP_ID runtime=$branch clipboard=$clip screenshot=$shot inject=$inject"; } >"$LOG" 2>/dev/null || LOG=/dev/null
     exec flatpak run "${envs[@]}" "$FLATPAK_APP_ID" --ozone-platform=wayland "$@" >>"$LOG" 2>&1
 fi
 

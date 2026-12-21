@@ -41,8 +41,13 @@ make clean >/dev/null 2>&1 || true
 make -j"$(nproc)" VERSION="$version"
 
 for f in libqq-wl-portal.so libqq-clipbridge.so libqq-screenshot.so \
-    libqq-borderfix.so qq-screenshot-helper; do
+    libqq-borderfix.so libqq-inject.so qq-screenshot-helper qq-ptt-decode; do
     install -Dm755 "$f" "$stage/$f"
+done
+# JS 注入层（语音消息、闪传卡片、共享工具栏尺寸等）：和原生一样放在 inject/，
+# ptt.cjs 按 ../qq-ptt-decode 找解码器
+for f in src/inject/*; do
+    install -Dm644 "$f" "$stage/inject/${f##*/}"
 done
 printf '%s\n' "$branch" >"$stage/runtime"
 
