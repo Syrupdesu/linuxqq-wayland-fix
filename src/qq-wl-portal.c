@@ -1622,7 +1622,27 @@ int execv(const char *path, char *const argv[])
  * 原生 XWayland 上这些 atom 早由合成器/窗口管理器建好。这里在 Flatpak 下改成「不存在就创建」：
  * 之后 GetProperty 得到的是「属性不存在」，QQ 按没有窗口处理。
  * 本库不链接 libX11：类型按 Xlib 的 ABI 写（Atom 是 unsigned long，Bool 是 int）。
+ *
+ * 真函数不能只靠 RTLD_NEXT：QQ 主程序不链接 libX11，它是跟着 wrapper.node 等 dlopen 进来的
+ * （局部作用域），没有别的预加载库链接 libX11 时 RTLD_NEXT 找不到它。调用方既然在调 Xlib，
+ * libX11 一定已经加载，用 RTLD_NOLOAD 取出来（和 libpulse 的处理一样）。找不到时不缓存，下次再找。
  */
+static void *x11_real(const char *name)
+{
+    void *f = fp_next(name);
+    if (!f) {
+        void *h = dlopen("libX11.so.6", RTLD_LAZY | RTLD_NOLOAD);
+        if (h) {
+            void *(*real_dlsym)(void *, const char *) =
+                (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
+            if (!real_dlsym)
+                real_dlsym = (void *(*)(void *, const char *))dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
+            f = real_dlsym ? real_dlsym(h, name) : NULL;
+            dlclose(h); /* 只是去掉 NOLOAD 加的引用，库本身仍由调用方持有 */
+        }
+    }
+    return f;
+}
 static int fp_in_flatpak(void)
 {
     static int state = -1;
@@ -1638,7 +1658,7 @@ unsigned long XInternAtom(void *dpy, const char *name, int only_if_exists)
     unsigned long atom;
 
     if (!next)
-        next = (unsigned long (*)(void *, const char *, int))fp_next("XInternAtom");
+        next = (unsigned long (*)(void *, const char *, int))x11_real("XInternAtom");
     if (!next)
         return 0;
     atom = next(dpy, name, only_if_exists);
@@ -1652,7 +1672,7 @@ int XInternAtoms(void *dpy, char **names, int count, int only_if_exists, unsigne
     static int (*next)(void *, char **, int, int, unsigned long *);
 
     if (!next)
-        next = (int (*)(void *, char **, int, int, unsigned long *))fp_next("XInternAtoms");
+        next = (int (*)(void *, char **, int, int, unsigned long *))x11_real("XInternAtoms");
     if (!next)
         return 0;
     if (only_if_exists && fp_in_flatpak())
