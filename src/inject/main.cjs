@@ -58,4 +58,27 @@ try {
     console.error('[qq-inject] 屏幕共享工具栏开窗尺寸修复加载失败:', error && error.stack || error);
 }
 
+// 用户自己的注入模块：启动器把 ~/.config/linuxqq-wayland-fix/inject.d/*.cjs 的目录传进来
+// （Flatpak 下是复制进沙盒能读的数据目录）。按文件名顺序加载，导出了 install() 就调用；
+// 本仓库不放任何模块，这只是给其它工具（如 qq-tweaks）留的接口。
+const userDir = process.env.QQ_WAYLAND_FIX_USER_INJECT_DIR;
+delete process.env.QQ_WAYLAND_FIX_USER_INJECT_DIR;
+if (userDir) {
+    let names = [];
+    try {
+        names = require('node:fs').readdirSync(userDir).filter(n => n.endsWith('.cjs')).sort();
+    } catch (error) {
+        console.error('[qq-inject] 读不到用户注入目录:', userDir, error && error.message || error);
+    }
+    for (const name of names) {
+        try {
+            const mod = require(require('node:path').join(userDir, name));
+            if (mod && typeof mod.install === 'function') mod.install();
+            console.log('[qq-inject] 已加载用户模块', name);
+        } catch (error) {
+            console.error('[qq-inject] 用户模块加载失败:', name, error && error.stack || error);
+        }
+    }
+}
+
 require(original);

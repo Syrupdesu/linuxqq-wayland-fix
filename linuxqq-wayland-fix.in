@@ -57,6 +57,8 @@ SCREENSHOT_LIB="$LIBDIR/libqq-screenshot.so"
 BORDERFIX_LIB="$LIBDIR/libqq-borderfix.so"
 INJECT_LIB="$LIBDIR/libqq-inject.so"
 INJECT_ENTRY="$LIBDIR/inject/main.cjs"
+# 用户注入模块（*.cjs），由 inject/main.cjs 在 QQ 的入口之前加载；给其它工具留的接口
+USER_INJECT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/linuxqq-wayland-fix/inject.d"
 LOG="${QQ_WAYLAND_FIX_LOG:-${XDG_RUNTIME_DIR:-/tmp}/linuxqq-wayland-fix.log}"
 QQ_CRASH_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/QQ/crash_files"
 CRASH_KEEP="${XDG_CACHE_HOME:-$HOME/.cache}/linuxqq-wayland-fix/crash"
@@ -1527,6 +1529,12 @@ if [[ "$QQ_MODE" == flatpak ]]; then
     if [[ "$inject" == on ]]; then
         envs+=("--env=QQ_WAYLAND_FIX_INJECT=$fdir/inject/main.cjs")
         [[ -x "$fdir/qq-ptt-decode" ]] || envs+=("--env=QQ_PTT_FIX_DISABLE=1")
+        # 沙盒读不到 ~/.config：用户模块复制进 QQ 的数据目录（每次同步，删掉的模块也跟着删）
+        rm -rf "$fdir/user-inject"
+        if compgen -G "$USER_INJECT_DIR/*.cjs" >/dev/null; then
+            mkdir -p "$fdir/user-inject" && cp -f "$USER_INJECT_DIR"/*.cjs "$fdir/user-inject/" &&
+                envs+=("--env=QQ_WAYLAND_FIX_USER_INJECT_DIR=$fdir/user-inject")
+        fi
     fi
     # 用户自己设的 QQ_* 调试开关：沙盒不继承宿主环境，要显式传进去
     while IFS='=' read -r k v; do
@@ -1583,6 +1591,7 @@ for lib in "$SCREENSHARE_LIB" "$CLIPBOARD_LIB" "$SCREENSHOT_LIB" "$BORDERFIX_LIB
 done
 # libqq-inject.so 让 QQ 主进程先加载这个入口（语音消息播放、闪传卡片），再照常启动
 inject_enabled && export QQ_WAYLAND_FIX_INJECT="$INJECT_ENTRY"
+inject_enabled && compgen -G "$USER_INJECT_DIR/*.cjs" >/dev/null && export QQ_WAYLAND_FIX_USER_INJECT_DIR="$USER_INJECT_DIR"
 ptt_enabled || export QQ_PTT_FIX_DISABLE=1   # 入口据此跳过语音修复（比如缺 qq-ptt-decode）
 export LD_PRELOAD="$preload${LD_PRELOAD:+:$LD_PRELOAD}"
 
