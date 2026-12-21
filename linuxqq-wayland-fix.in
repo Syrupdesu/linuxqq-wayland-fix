@@ -40,7 +40,7 @@
 #   QQ_WAYLAND_FIX_MODE       auto（默认，优先原生 QQ，没有再找 Flatpak）| native | flatpak
 #   QQ_WAYLAND_FIX_FLATPAK_LIBDIR  Flatpak 模式用的库目录（默认先找 <LIBEXECDIR>/flatpak/<runtime>，
 #                             再找 ~/.local/share/linuxqq-wayland-fix/flatpak/<runtime>）
-#   QQ_WAYLAND_FIX_FLATPAK_SCREENSHOT=1  Flatpak 下也注入截图库（画面不正确，仅用于防闪退）
+#   QQ_SCREENSHOT_OUTPUT      Flatpak 下截哪块输出（如 eDP-1；默认是逻辑坐标原点那块）
 #
 # Flatpak 版 QQ（com.qq.QQ）跑在沙盒里：不装任何 flatpak override，库放在 QQ 自己的
 # ~/.var/app/com.qq.QQ/data/linuxqq-wayland-fix/<runtime>/ 下，靠 --env 注入。
@@ -988,10 +988,12 @@ doctor() {
         else
             note "剪贴板修复: 已用 QQ_CLIPBOARD_FIX_DISABLE 关闭"
         fi
-        if [[ "${QQ_WAYLAND_FIX_FLATPAK_SCREENSHOT:-}" =~ ^(1|true|yes)$ ]]; then
-            note "截图修复: 沙盒内没有 XWayland（QQ 用 Xvfb），截图画面不可用，仅注入库防闪退"
+        if [[ -n "${QQ_SCREENSHOT_FIX_DISABLE:-}" && "${QQ_SCREENSHOT_FIX_DISABLE}" != 0 ]]; then
+            note "截图修复: 已由 QQ_SCREENSHOT_FIX_DISABLE 关闭"
+        elif [[ -r "$fdir/libqq-screenshot.so" && -x "$fdir/qq-screenshot-helper" ]]; then
+            pass "截图修复: 按 Wayland 输出布局、经 Screenshot portal 截取（第一次截图时桌面可能询问是否允许）"
         else
-            note "截图修复: Flatpak 沙盒下不支持（没有 XWayland，Xvfb 的屏幕几何是假的）"
+            bad "截图修复: 缺 $fdir/libqq-screenshot.so 或 qq-screenshot-helper，截图会闪退"
         fi
     else
         [[ -r "$SCREENSHARE_LIB" ]] && pass "屏幕共享修复: $SCREENSHARE_LIB" || bad "找不到 $SCREENSHARE_LIB"
@@ -1434,8 +1436,10 @@ if [[ "$QQ_MODE" == flatpak ]]; then
         preload="$preload:$fdir/libqq-clipbridge.so"
         clip=on
     fi
+    # 截图：Xvfb 的布局是假的，截图库在沙盒里改用 Wayland 输出的布局，经 Screenshot portal
+    # 截取（KWin 的 ScreenShot2 沙盒里调不到）。和原生一样用 QQ_SCREENSHOT_FIX_DISABLE=1 关闭。
     shot=off
-    if [[ "${QQ_WAYLAND_FIX_FLATPAK_SCREENSHOT:-}" =~ ^(1|true|yes)$ ]] &&
+    if [[ -z "${QQ_SCREENSHOT_FIX_DISABLE:-}" || "${QQ_SCREENSHOT_FIX_DISABLE}" == 0 ]] &&
         [[ -r "$fdir/libqq-screenshot.so" ]]; then
         preload="$preload:$fdir/libqq-screenshot.so"
         shot=on
@@ -1455,6 +1459,16 @@ if [[ "$QQ_MODE" == flatpak ]]; then
     )
     if [[ "$shot" == on ]]; then
         envs+=("--env=QQ_SCREENSHOT_HELPER=$fdir/qq-screenshot-helper")
+        # portal 截图在沙盒里删不掉（document portal 只读导出），交给沙盒外清理。
+        # $XDG_RUNTIME_DIR/app/<app id> 沙盒内外是同一个目录。
+        shot_spool="${XDG_RUNTIME_DIR:-/run/user/$UID}/app/$FLATPAK_APP_ID/linuxqq-wayland-fix-shots"
+        host_helper="$(flatpak_data_dir "$branch")/qq-screenshot-helper"
+        if [[ -n "${XDG_RUNTIME_DIR:-}" && -x "$host_helper" ]] && mkdir -p "$shot_spool" 2>/dev/null; then
+            chmod 700 "$shot_spool" 2>/dev/null
+            envs+=("--env=QQ_SCREENSHOT_CLEANUP_DIR=$shot_spool")
+        else
+            host_helper=""
+        fi
     else
         envs+=("--env=QQ_SCREENSHOT_FIX_DISABLE=1")
     fi
@@ -1472,6 +1486,10 @@ if [[ "$QQ_MODE" == flatpak ]]; then
     done < <(env)
 
     { echo "=== linuxqq-wayland-fix $VERSION $(date '+%F %T') flatpak $FLATPAK_APP_ID runtime=$branch clipboard=$clip screenshot=$shot inject=$inject border=$border"; } >"$LOG" 2>/dev/null || LOG=/dev/null
+    # 清理进程盯着本进程（exec 成 flatpak run，QQ 退出时结束）；双重 fork，不做 QQ 的子进程
+    if [[ "$shot" == on && -n "${host_helper:-}" ]]; then
+        ( "$host_helper" cleanup "$shot_spool" "$$" </dev/null >>"$LOG" 2>&1 & )
+    fi
     exec flatpak run "${envs[@]}" "$FLATPAK_APP_ID" --ozone-platform=wayland "$@" >>"$LOG" 2>&1
 fi
 

@@ -71,6 +71,7 @@ struct output {
     int w, h;
     int mode_w, mode_h, scale, transform; /* wl_output 的原生模式尺寸 / scale / 旋转 */
     int log_w, log_h;          /* xdg-output 的逻辑尺寸（分数缩放后） */
+    int log_x, log_y;          /* xdg-output 的逻辑位置（Flatpak 下拼布局用） */
     struct zxdg_output_v1 *xdg;
     struct output *next;
 };
@@ -147,7 +148,12 @@ static void reg_global(void *data, struct wl_registry *r, uint32_t id, const cha
 static void reg_remove(void *d, struct wl_registry *r, uint32_t id) { (void)d; (void)r; (void)id; }
 
 static void xdg_out_pos(void *d, struct zxdg_output_v1 *x, int32_t px, int32_t py)
-{ (void)d; (void)x; (void)px; (void)py; }
+{
+    struct output *out = d;
+    (void)x;
+    out->log_x = px;
+    out->log_y = py;
+}
 static void xdg_out_size(void *d, struct zxdg_output_v1 *x, int32_t w, int32_t h)
 {
     struct output *out = d;
@@ -630,6 +636,95 @@ static int niri_focused_output(char *name, size_t name_size)
 }
 
 /*
+ * Flatpak 版 QQ：沙盒里没有 XWayland，QQ 用的是 Xvfb（1280x1024 的假屏，没有窗口管理器），
+ * XRandR 的显示器名字、位置、指针位置全都和真实输出对不上。这里不问 X，直接从
+ * Wayland 输出拼布局：目标是 QQ_SCREENSHOT_OUTPUT 指定的输出，否则是逻辑坐标原点所在的
+ * 那块（通常是主屏），再不行取第一块。返回它的逻辑矩形；bw/bh（可为 NULL）是所有输出的
+ * 逻辑包围盒，也就是 portal 整屏截图对应的坐标系。结果缓存 5 秒。
+ */
+static int in_flatpak(void)
+{
+    static int state = -1;
+    if (state < 0)
+        state = access("/.flatpak-info", F_OK) == 0;
+    return state;
+}
+
+static int flatpak_monitor(char *name, size_t name_size, int *mx, int *my, int *mw, int *mh,
+                           int *bw, int *bh)
+{
+    static struct { char name[64]; int x, y, w, h, bw, bh; struct timespec at; } fc;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (!fc.name[0] ||
+        (now.tv_sec - fc.at.tv_sec) * 1000 + (now.tv_nsec - fc.at.tv_nsec) / 1000000 >= 5000) {
+        struct capture c = { 0 };
+        c.dpy = wl_display_connect(NULL);
+        if (!c.dpy)
+            return 0;
+        struct wl_registry *reg = wl_display_get_registry(c.dpy);
+        wl_registry_add_listener(reg, &registry_listener, &c);
+        wl_display_roundtrip(c.dpy);
+        wl_display_roundtrip(c.dpy); /* wl_output.name/mode/scale */
+        wl_registry_destroy(reg);
+        if (c.xdg_mgr) {
+            for (struct output *o = c.outputs; o; o = o->next) {
+                o->xdg = zxdg_output_manager_v1_get_xdg_output(c.xdg_mgr, o->wl);
+                zxdg_output_v1_add_listener(o->xdg, &xdg_output_listener, o);
+            }
+            wl_display_roundtrip(c.dpy);
+        }
+        const char *want = getenv("QQ_SCREENSHOT_OUTPUT");
+        struct output *pick = NULL, *origin = NULL, *last = NULL;
+        int minx = 0, miny = 0, maxx = 0, maxy = 0, first = 1;
+        for (struct output *o = c.outputs; o; o = o->next) {
+            if (o->mode_w <= 0 || o->mode_h <= 0)
+                continue;
+            if (o->log_w <= 0 || o->log_h <= 0) { /* 没有 xdg-output：按整数 scale 估算 */
+                int sc = o->scale > 0 ? o->scale : 1;
+                o->log_w = o->mode_w / sc;
+                o->log_h = o->mode_h / sc;
+            }
+            if (want && *want && !strcmp(o->name, want))
+                pick = o;
+            if (!o->log_x && !o->log_y)
+                origin = o;
+            last = o; /* registry 是头插的，最后一个是合成器最先公布的输出 */
+            if (first || o->log_x < minx) minx = o->log_x;
+            if (first || o->log_y < miny) miny = o->log_y;
+            if (first || o->log_x + o->log_w > maxx) maxx = o->log_x + o->log_w;
+            if (first || o->log_y + o->log_h > maxy) maxy = o->log_y + o->log_h;
+            first = 0;
+        }
+        if (!pick)
+            pick = origin ? origin : last;
+        if (pick) {
+            snprintf(fc.name, sizeof fc.name, "%s", pick->name);
+            fc.x = pick->log_x - minx;
+            fc.y = pick->log_y - miny;
+            fc.w = pick->log_w;
+            fc.h = pick->log_h;
+            fc.bw = maxx - minx;
+            fc.bh = maxy - miny;
+            fc.at = now;
+        }
+        capture_free(&c);
+        if (!pick)
+            return 0;
+    }
+    snprintf(name, name_size, "%s", fc.name);
+    *mx = fc.x;
+    *my = fc.y;
+    *mw = fc.w;
+    *mh = fc.h;
+    if (bw)
+        *bw = fc.bw;
+    if (bh)
+        *bh = fc.bh;
+    return 1;
+}
+
+/*
  * pick_monitor：want 非空按名字选（niri 的聚焦输出），否则选指针所在的
  * XRandR 显示器。返回名字和 X 逻辑尺寸。
  */
@@ -684,6 +779,8 @@ static int target_monitor(Display *dpy, char *name, size_t name_size,
                           int *mx, int *my, int *mw, int *mh)
 {
     char niri[64];
+    if (in_flatpak())
+        return flatpak_monitor(name, name_size, mx, my, mw, mh, NULL, NULL);
     if (niri_focused_output(niri, sizeof niri) &&
         pick_monitor(dpy, niri, name, name_size, mx, my, mw, mh))
         return 1;
@@ -707,6 +804,11 @@ static int kde_mode(void)
     const char *v = getenv("QQ_SCREENSHOT_KDE");
     if (v && *v) {
         mode = !strcmp(v, "0") ? -1 : 1;
+        return mode;
+    }
+    /* Flatpak 沙盒里调不到 org.kde.KWin，KDE 也走 portal */
+    if (in_flatpak()) {
+        mode = 0;
         return mode;
     }
     const char *de = getenv("XDG_CURRENT_DESKTOP");
@@ -737,6 +839,11 @@ static int portal_enabled(void)
     const char *v = getenv("QQ_SCREENSHOT_PORTAL");
     if (v && *v) {
         state = !strcmp(v, "0") ? 0 : 1;
+        return state;
+    }
+    /* Flatpak：沙盒里一定能调 portal；Wayland 截屏协议多半被 security-context 藏起来 */
+    if (in_flatpak()) {
+        state = 1;
         return state;
     }
     const char *de = getenv("XDG_CURRENT_DESKTOP");
@@ -894,7 +1001,17 @@ static uint32_t *helper_monitor_image(const char *mode, Display *dpy,
     Window r;
     int rx, ry;
     unsigned rw = 0, rh = 0, bw, depth;
-    if (!XGetGeometry(dpy, DefaultRootWindow(dpy), &r, &rx, &ry, &rw, &rh, &bw, &depth) || !rw || !rh) {
+    char fname[64];
+    int fx, fy, fw, fh, fbw = 0, fbh = 0;
+    if (in_flatpak()) {
+        /* Xvfb 的根窗口尺寸是假的：按 Wayland 输出的逻辑包围盒裁剪 */
+        if (!flatpak_monitor(fname, sizeof fname, &fx, &fy, &fw, &fh, &fbw, &fbh) || fbw <= 0 || fbh <= 0) {
+            free(kpix);
+            return NULL;
+        }
+        rw = (unsigned)fbw;
+        rh = (unsigned)fbh;
+    } else if (!XGetGeometry(dpy, DefaultRootWindow(dpy), &r, &rx, &ry, &rw, &rh, &bw, &depth) || !rw || !rh) {
         free(kpix);
         return NULL;
     }
@@ -1346,8 +1463,27 @@ MonitorInfo *XRRGetMonitors(Display *dpy, Window w, Bool active, int *n)
 
     MonitorInfo *m = real(dpy, w, active, n);
     if (m && n && *n > 0 && drawing_rect_fix_enabled() &&
-        called_from(__builtin_return_address(0), "libAVSDKPlugin.so"))
-        for (int i = 0; i < *n; i++)
-            monitor_to_logical(dpy, &m[i]);
+        called_from(__builtin_return_address(0), "libAVSDKPlugin.so")) {
+        char fname[64];
+        int fx, fy, fw, fh;
+        if (in_flatpak()) {
+            /* Xvfb 只有一块 1280x1024 的假屏：换成真实输出的逻辑矩形（序号仍是 0） */
+            if (flatpak_monitor(fname, sizeof fname, &fx, &fy, &fw, &fh, NULL, NULL)) {
+                static int logged;
+                if (!logged) {
+                    logged = 1;
+                    LOG("drawing rect (flatpak): Xvfb %dx%d -> %s logical %dx%d+%d+%d",
+                        m[0].width, m[0].height, fname, fw, fh, fx, fy);
+                }
+                m[0].x = fx;
+                m[0].y = fy;
+                m[0].width = fw;
+                m[0].height = fh;
+            }
+        } else {
+            for (int i = 0; i < *n; i++)
+                monitor_to_logical(dpy, &m[i]);
+        }
+    }
     return m;
 }

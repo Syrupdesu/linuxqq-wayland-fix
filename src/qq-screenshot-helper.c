@@ -17,6 +17,13 @@
  *     GNOME 上这是唯一官方截图路（会弹 GNOME 的截图对话框，用户确认后出图）；
  *     KDE 的 portal 后端是静默的（无对话框）。QQ 进程里因此不需要跑 GLib
  *     主循环，库侧只做裁剪。
+ *
+ *   cleanup 模式（Flatpak 用，跑在沙盒外）：qq-screenshot-helper cleanup <目录> <pid>
+ *     沙盒里的 portal 截图文件是 document portal 只读导出的，沙盒里删不掉，
+ *     每截一次图 ~/Pictures 里就多一张整屏截图。沙盒里的 helper 把文档 ID 写进
+ *     <目录>（$XDG_RUNTIME_DIR/app/com.qq.QQ/ 下，沙盒内外同一个目录），这里在宿主上
+ *     查 Documents.Info：只授权给了 com.qq.QQ、是两分钟内新建的 .png 才删文件和文档。
+ *     <pid> 退出（启动器 exec 成的 flatpak run，QQ 退出时结束）后自己退出。
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -27,7 +34,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <dirent.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -324,6 +334,130 @@ static gboolean portal_timeout(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
+/* ---------------- Flatpak：沙盒外清理 portal 截图文件 ---------------- */
+
+static int valid_doc_id(const char *id, size_t len)
+{
+    if (!len || len > 64)
+        return 0;
+    for (size_t i = 0; i < len; i++)
+        if (!g_ascii_isalnum(id[i]) && id[i] != '_' && id[i] != '-')
+            return 0;
+    return 1;
+}
+
+/* 沙盒里：path 是 /run/user/<uid>/doc/<ID>/<文件名> 时，把 ID 交给沙盒外的 cleanup。 */
+static void request_host_cleanup(const char *path)
+{
+    const char *dir = getenv("QQ_SCREENSHOT_CLEANUP_DIR");
+    if (!dir || !*dir)
+        return;
+    /* 不用 g_build_filename：末尾的空元素不会带出结尾的 '/' */
+    char *prefix = g_strdup_printf("%s/doc/", g_get_user_runtime_dir());
+    size_t plen = strlen(prefix);
+    int under = !strncmp(path, prefix, plen);
+    g_free(prefix);
+    const char *id = path + plen;
+    const char *slash = under ? strchr(id, '/') : NULL;
+    if (!slash || !valid_doc_id(id, (size_t)(slash - id))) {
+        fprintf(stderr, "[qq-shot-helper] %s is not a document-portal file, nothing to clean up\n", path);
+        return;
+    }
+    char *req = g_strdup_printf("%s/%.*s", dir, (int)(slash - id), id);
+    int fd = open(req, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd >= 0)
+        close(fd);
+    else
+        fprintf(stderr, "[qq-shot-helper] cannot queue cleanup %s: %s\n", req, strerror(errno));
+    g_free(req);
+}
+
+#define DOCS_SERVICE "org.freedesktop.portal.Documents"
+#define DOCS_OBJECT  "/org/freedesktop/portal/documents"
+#define DOCS_IFACE   "org.freedesktop.portal.Documents"
+#define CLEANUP_APP  "com.qq.QQ"
+
+static void cleanup_one(GDBusConnection *bus, const char *id)
+{
+    GError *err = NULL;
+    GVariant *r = g_dbus_connection_call_sync(bus, DOCS_SERVICE, DOCS_OBJECT, DOCS_IFACE, "Info",
+                                              g_variant_new("(s)", id), G_VARIANT_TYPE("(aya{sas})"),
+                                              G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &err);
+    if (!r) {
+        fprintf(stderr, "[qq-shot-cleanup] Info %s: %s\n", id, err->message);
+        g_error_free(err);
+        return;
+    }
+    GVariant *pv = NULL, *apps = NULL;
+    g_variant_get(r, "(@ay@a{sas})", &pv, &apps);
+    const char *path = g_variant_get_bytestring(pv);
+    struct stat st;
+    const char *why = NULL;
+
+    /* 只删 QQ 自己通过 portal 拿到、而且刚刚建出来的截图 */
+    GVariant *mine = g_variant_lookup_value(apps, CLEANUP_APP, NULL);
+    int only_qq = g_variant_n_children(apps) == 1 && mine;
+    if (mine)
+        g_variant_unref(mine);
+    if (!only_qq)
+        why = "document is shared with other apps";
+    else if (!g_str_has_suffix(path, ".png"))
+        why = "not a .png";
+    else if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode))
+        why = "not a regular file";
+    else if (st.st_uid != getuid())
+        why = "not owned by user";
+    else if (time(NULL) - st.st_mtime > 120 || time(NULL) - st.st_mtime < -5)
+        why = "not created just now";
+
+    if (why) {
+        fprintf(stderr, "[qq-shot-cleanup] keep %s: %s\n", path, why);
+    } else if (unlink(path) == 0) {
+        fprintf(stderr, "[qq-shot-cleanup] removed %s\n", path);
+        GVariant *d = g_dbus_connection_call_sync(bus, DOCS_SERVICE, DOCS_OBJECT, DOCS_IFACE, "Delete",
+                                                  g_variant_new("(s)", id), NULL,
+                                                  G_DBUS_CALL_FLAGS_NONE, 5000, NULL, NULL);
+        if (d)
+            g_variant_unref(d);
+    } else {
+        fprintf(stderr, "[qq-shot-cleanup] unlink %s: %s\n", path, strerror(errno));
+    }
+    g_variant_unref(pv);
+    g_variant_unref(apps);
+    g_variant_unref(r);
+}
+
+static int cleanup_serve(const char *dir, pid_t watch)
+{
+    GError *err = NULL;
+    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &err);
+    if (!bus) {
+        fprintf(stderr, "[qq-shot-cleanup] session bus: %s\n", err->message);
+        return 1;
+    }
+    for (;;) {
+        DIR *d = opendir(dir);
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d))) {
+                if (e->d_name[0] == '.')
+                    continue;
+                char *req = g_build_filename(dir, e->d_name, NULL);
+                unlink(req);
+                g_free(req);
+                if (valid_doc_id(e->d_name, strlen(e->d_name)))
+                    cleanup_one(bus, e->d_name);
+            }
+            closedir(d);
+        }
+        if (kill(watch, 0) != 0 && errno == ESRCH)
+            break;
+        sleep(1);
+    }
+    g_object_unref(bus);
+    return 0;
+}
+
 static int portal_capture(void)
 {
     GError *err = NULL;
@@ -427,6 +561,7 @@ static int portal_capture(void)
     }
     unlink(path); /* 抓完就删：QQ 每次截图不该在 ~/Pictures 里留文件 */
     fprintf(stderr, "[qq-shot-helper] portal screenshot file %s (%zu bytes)\n", path, (size_t)len);
+    request_host_cleanup(path);
     g_free(path);
 
     int iw = 0, ih = 0;
@@ -455,6 +590,8 @@ static int portal_capture(void)
 
 int main(int argc, char **argv)
 {
+    if (argc > 3 && strcmp(argv[1], "cleanup") == 0)
+        return cleanup_serve(argv[2], (pid_t)atol(argv[3]));
     if (argc > 1 && strcmp(argv[1], "portal") == 0) {
         int timeout = 60;
         const char *tv = getenv("QQ_SCREENSHOT_PORTAL_TIMEOUT");
