@@ -58,6 +58,12 @@ try {
     console.error('[qq-inject] 屏幕共享工具栏开窗尺寸修复加载失败:', error && error.stack || error);
 }
 
+try {
+    require('./portalpaste.cjs').install();
+} catch (error) {
+    console.error('[qq-inject] Flatpak 文件粘贴加载失败:', error && error.stack || error);
+}
+
 // 用户自己的注入模块：启动器把 ~/.config/linuxqq-wayland-fix/inject.d/*.cjs 的目录传进来
 // （Flatpak 下是复制进沙盒能读的数据目录）。按文件名顺序加载，导出了 install() 就调用；
 // 本仓库不放任何模块，这只是给其它工具（如 qq-tweaks）留的接口。

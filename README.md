@@ -239,6 +239,9 @@ linuxqq-wayland-fix --doctor
   清理进程，只删 QQ 刚通过 portal 拿到的那张。多显示器时截逻辑坐标原点那块，
   `QQ_SCREENSHOT_OUTPUT=<输出名>` 可以指定。
 - **剪贴板**在 KDE 上也默认开启（和原生相反）：沙盒里 QQ 的 X11 是 Xvfb，KWin 同步不到它。
+- **文件**：沙盒只能读「下载」文件夹。在文件管理器里复制别处的文件，再到 QQ 里粘贴可以发送：
+  启动器经 FileTransfer portal 换成只授权这几个文件的路径（KDE、GTK 4 的文件管理器支持）。
+  **拖放只认「下载」里的文件**：拖放数据由 QQ 里的 Chromium 直接处理，插不进去。
 - **ANGLE**：`auto` 不开 vulkan。实测有的机器开着时拖动 QQ 窗口，其它窗口上会出现闪烁的
   白线；观看共享花屏时可以设 `QQ_WAYLAND_FIX_ANGLE=vulkan` 试试，混合显卡规避和失败
   自动回退照样生效。
