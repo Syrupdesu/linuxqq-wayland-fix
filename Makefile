@@ -33,13 +33,14 @@ BF_LIB     := libqq-borderfix.so
 INJ_LIB    := libqq-inject.so
 PTT_DECODE := qq-ptt-decode
 SHOT_HELPER := qq-screenshot-helper
+CLIP_PROXY := qq-clip-proxy
 SHOT_HELPER_DESKTOP := $(SHOT_HELPER).desktop
 CMD        := $(NAME)
 CB_PROTOCOLS := ext-data-control-v1 wlr-data-control-unstable-v1
 CB_GEN_H   := $(CB_PROTOCOLS:%=build/%-client-protocol.h)
 CB_GEN_C   := $(CB_PROTOCOLS:%=build/%-protocol.c)
 
-all: $(SS_LIB) $(CB_LIB) $(SH_LIB) $(BF_LIB) $(INJ_LIB) $(PTT_DECODE) $(SHOT_HELPER) $(SHOT_HELPER_DESKTOP) $(CMD)
+all: $(SS_LIB) $(CB_LIB) $(SH_LIB) $(BF_LIB) $(INJ_LIB) $(PTT_DECODE) $(SHOT_HELPER) $(CLIP_PROXY) $(SHOT_HELPER_DESKTOP) $(CMD)
 
 build/qq-wl-portal.o: src/qq-wl-portal.c
 	@mkdir -p build
@@ -85,6 +86,10 @@ $(SH_LIB): src/qq-screenshot.c $(SH_GEN_H) $(SH_GEN_C)
 $(SHOT_HELPER): src/qq-screenshot-helper.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra $(SS_CFLAGS) -o $@ $< $(SS_LIBS) -lz
 
+# Flatpak 版 QQ 的剪贴板代理，跑在沙盒外（只有 Flatpak 库包用，make install 不装）
+$(CLIP_PROXY): src/qq-clip-proxy.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -Wall -Wextra $(LDFLAGS) -o $@ $<
+
 $(SHOT_HELPER_DESKTOP): $(SHOT_HELPER_DESKTOP).in
 	sed -e 's|@LIBEXECDIR@|$(LIBEXECDIR)|g' $< > $@
 
@@ -126,7 +131,7 @@ install: all
 	install -Dm644 LICENSE           $(DESTDIR)$(DATADIR)/licenses/$(NAME)/LICENSE
 
 clean:
-	rm -rf build src/*.o $(SS_LIB) $(CB_LIB) $(SH_LIB) $(BF_LIB) $(INJ_LIB) $(PTT_DECODE) $(SHOT_HELPER) $(SHOT_HELPER_DESKTOP) $(CMD)
+	rm -rf build src/*.o $(SS_LIB) $(CB_LIB) $(SH_LIB) $(BF_LIB) $(INJ_LIB) $(PTT_DECODE) $(SHOT_HELPER) $(CLIP_PROXY) $(SHOT_HELPER_DESKTOP) $(CMD)
 
 print-version:
 	@echo $(VERSION)

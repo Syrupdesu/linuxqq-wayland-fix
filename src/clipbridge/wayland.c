@@ -157,21 +157,37 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
 
 static const struct wl_registry_listener reg_listener = { reg_global, reg_remove };
 
-/* 成功返回 Wayland 连接的 fd；合成器两种 data-control 都没有时返回 -1 */
-int cb_wl_open(void)
+/* 连上 name（NULL 是默认的合成器）并找到 data-control；没有就断开，返回 0 */
+static int open_display(const char *name)
 {
-    cb_wdpy = wl_display_connect(NULL);
+    seat = NULL;
+    dcm = NULL;
+    wlr_dcm = NULL;
+    cb_wdpy = wl_display_connect(name);
     if (!cb_wdpy)
-        return -1;
+        return 0;
     struct wl_registry *reg = wl_display_get_registry(cb_wdpy);
     wl_registry_add_listener(reg, &reg_listener, NULL);
     wl_display_roundtrip(cb_wdpy);
-    if (!seat || (!dcm && !wlr_dcm)) {
-        LOG("compositor supports neither ext-data-control nor wlr-data-control (e.g. GNOME); "
-            "QQ keeps using the X11 clipboard");
-        wl_display_disconnect(cb_wdpy);
-        cb_wdpy = NULL;
-        return -1;
+    if (seat && (dcm || wlr_dcm))
+        return 1;
+    wl_display_disconnect(cb_wdpy);
+    cb_wdpy = NULL;
+    return 0;
+}
+
+/* 成功返回 Wayland 连接的 fd；合成器两种 data-control 都没有时返回 -1 */
+int cb_wl_open(void)
+{
+    /* KWin 6.8 起不给沙盒程序 data-control：改连启动器在沙盒外开的代理（qq-clip-proxy） */
+    const char *proxy = getenv("QQ_CLIPBRIDGE_PROXY");
+    if (!open_display(NULL)) {
+        if (!proxy || !*proxy || !open_display(proxy)) {
+            LOG("compositor supports neither ext-data-control nor wlr-data-control (e.g. GNOME)%s; "
+                "QQ keeps using the X11 clipboard", proxy && *proxy ? ", and neither does qq-clip-proxy" : "");
+            return -1;
+        }
+        LOG("compositor hides data-control from the sandbox, using qq-clip-proxy");
     }
     device = dcm ? ext_data_control_manager_v1_get_data_device(dcm, seat)
                  : (struct ext_data_control_device_v1 *)zwlr_data_control_manager_v1_get_data_device(wlr_dcm, seat);

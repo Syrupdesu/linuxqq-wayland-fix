@@ -95,6 +95,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -139,6 +140,7 @@ struct wl_object_state {
 
 static struct wl_object_state wl_objects[MAX_WL_OBJECTS];
 static int wl_fds[MAX_WL_FDS];
+static ino_t wl_inos[MAX_WL_FDS]; /* 对应 socket 的 inode，用来发现 fd 被关掉后又给了别人 */
 static int wl_fd_count;
 static size_t wl_skip[MAX_WL_FDS]; /* 部分发送后，需要跳过的消息余量 */
 static uint8_t inject_buf[MAX_WL_FDS][64]; /* 待注入的完整消息（只在消息边界发） */
@@ -205,10 +207,35 @@ static void put_u32(uint8_t *p, uint32_t v)
 
 /* ---------------- 连接表 ---------------- */
 
+static ino_t fd_inode(int fd)
+{
+    struct stat st;
+    int saved = errno;
+    ino_t ino = fstat(fd, &st) == 0 ? st.st_ino : 0;
+    errno = saved;
+    return ino;
+}
+
+/* 连接关掉后 fd 号会被别的 socket（X11、D-Bus……）复用，那上面不是 Wayland 消息，不能再解析改写。
+ * Chromium 自己定义了 close，拦不到关闭，所以每次用 inode 核对。 */
 static int tracked_fd(int fd)
 {
     for (int i = 0; i < wl_fd_count; i++)
         if (wl_fds[i] == fd)
+            return fd_inode(fd) == wl_inos[i] ? i : -1;
+    return -1;
+}
+
+/* 给新连接找位置：先用同一 fd 号的旧位置，再用新位置，都没有时用已经关掉的连接的位置 */
+static int conn_slot(int fd)
+{
+    for (int i = 0; i < wl_fd_count; i++)
+        if (wl_fds[i] == fd)
+            return i;
+    if (wl_fd_count < MAX_WL_FDS)
+        return wl_fd_count++;
+    for (int i = 0; i < wl_fd_count; i++)
+        if (fd_inode(wl_fds[i]) != wl_inos[i])
             return i;
     return -1;
 }
@@ -217,6 +244,7 @@ static int tracked_fd(int fd)
 static void track_conn(int conn, int fd)
 {
     wl_fds[conn] = fd;
+    wl_inos[conn] = fd_inode(fd);
     wl_skip[conn] = 0;
     inject_len[conn] = 0;
     in_hdr_len[conn] = 0;
@@ -997,9 +1025,7 @@ int connect(int fd, const struct sockaddr *addr, socklen_t len)
     if (rc == 0 && !disabled && addr && addr->sa_family == AF_UNIX &&
         wayland_addr_matches((const struct sockaddr_un *)addr, len)) {
         pthread_mutex_lock(&lock);
-        int conn = tracked_fd(fd);
-        if (conn < 0 && wl_fd_count < MAX_WL_FDS)
-            conn = wl_fd_count++;
+        int conn = conn_slot(fd);
         if (conn >= 0)
             track_conn(conn, fd);
         pthread_mutex_unlock(&lock);

@@ -1034,6 +1034,9 @@ doctor() {
             [[ -r "$fdir/libqq-clipbridge.so" ]] \
                 && pass "剪贴板修复: 沙盒内 X11 剪贴板在 Xvfb 上，默认强制开启（KDE 也开）" \
                 || bad "剪贴板修复: 缺 $fdir/libqq-clipbridge.so，沙盒里和外面互贴会失效"
+            [[ -x "$(flatpak_lib_source "$(flatpak_runtime_branch)")/qq-clip-proxy" ]] \
+                && pass "剪贴板代理: 已就绪（KWin 6.8 起不给沙盒程序剪贴板接口，由沙盒外的 qq-clip-proxy 转接）" \
+                || bad "剪贴板代理: 库包里缺 qq-clip-proxy，KWin 6.8 及以后剪贴板会失效；请更新库包"
         else
             note "剪贴板修复: 已用 QQ_CLIPBOARD_FIX_DISABLE 关闭"
         fi
@@ -1488,6 +1491,15 @@ if [[ "$QQ_MODE" == flatpak ]]; then
     if flatpak_clipboard_on && [[ -r "$fdir/libqq-clipbridge.so" ]]; then
         preload="$preload:$fdir/libqq-clipbridge.so"
         clip=on
+        # KWin 6.8 起不给沙盒程序 data-control：在沙盒外开一个只放行剪贴板的 Wayland 代理。
+        # 从库包目录运行，不用 QQ 数据目录里的副本：那里沙盒里的 QQ 能改写。
+        clip_proxy="$(flatpak_lib_source "$branch")/qq-clip-proxy"
+        clip_sock="${XDG_RUNTIME_DIR:-/run/user/$UID}/app/$FLATPAK_APP_ID/qq-clip-$$.sock"
+        if [[ -x "$clip_proxy" ]] && mkdir -p "${clip_sock%/*}" 2>/dev/null; then
+            clip=on+proxy
+        else
+            clip_proxy=""
+        fi
     fi
     # 截图：Xvfb 的布局是假的，截图库在沙盒里改用 Wayland 输出的布局，经 Screenshot portal
     # 截取（KWin 的 ScreenShot2 沙盒里调不到）。和原生一样用 QQ_SCREENSHOT_FIX_DISABLE=1 关闭。
@@ -1510,6 +1522,7 @@ if [[ "$QQ_MODE" == flatpak ]]; then
         "--env=XDG_SESSION_TYPE=x11"
         "--env=MESA_SHADER_CACHE_DISABLE=${MESA_SHADER_CACHE_DISABLE:-true}"
     )
+    [[ -n "${clip_proxy:-}" ]] && envs+=("--env=QQ_CLIPBRIDGE_PROXY=$clip_sock")
     if [[ "$shot" == on ]]; then
         envs+=("--env=QQ_SCREENSHOT_HELPER=$fdir/qq-screenshot-helper")
         # portal 截图在沙盒里删不掉（document portal 只读导出），交给沙盒外清理。
@@ -1539,7 +1552,7 @@ if [[ "$QQ_MODE" == flatpak ]]; then
     # 用户自己设的 QQ_* 调试开关：沙盒不继承宿主环境，要显式传进去
     while IFS='=' read -r k v; do
         case "$k" in
-        QQ_WAYLAND_FIX_* | QQ_CLIPBOARD_FIX_FORCE | QQ_SCREENSHOT_HELPER | QQ_SCREENSHOT_FIX_DISABLE) continue ;;
+        QQ_WAYLAND_FIX_* | QQ_CLIPBOARD_FIX_FORCE | QQ_CLIPBRIDGE_PROXY | QQ_SCREENSHOT_HELPER | QQ_SCREENSHOT_FIX_DISABLE) continue ;;
         QQ_*) envs+=("--env=$k=$v") ;;
         esac
     done < <(env)
@@ -1564,6 +1577,9 @@ if [[ "$QQ_MODE" == flatpak ]]; then
     # 清理进程盯着本进程（exec 成 flatpak run，QQ 退出时结束）；双重 fork，不做 QQ 的子进程
     if [[ "$shot" == on && -n "${host_helper:-}" ]]; then
         ( "$host_helper" cleanup "$shot_spool" "$$" </dev/null >>"$LOG" 2>&1 & )
+    fi
+    if [[ -n "${clip_proxy:-}" ]]; then
+        ( "$clip_proxy" "$clip_sock" "$$" </dev/null >>"$LOG" 2>&1 & )
     fi
     exec flatpak run "${envs[@]}" "$FLATPAK_APP_ID" --ozone-platform=wayland "${angle_arg[@]}" "$@" >>"$LOG" 2>&1
 fi

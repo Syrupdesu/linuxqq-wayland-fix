@@ -41,7 +41,7 @@ make clean >/dev/null 2>&1 || true
 make -j"$(nproc)" VERSION="$version"
 
 for f in libqq-wl-portal.so libqq-clipbridge.so libqq-screenshot.so \
-    libqq-borderfix.so libqq-inject.so qq-screenshot-helper qq-ptt-decode; do
+    libqq-borderfix.so libqq-inject.so qq-screenshot-helper qq-clip-proxy qq-ptt-decode; do
     install -Dm755 "$f" "$stage/$f"
 done
 # JS 注入层（语音消息、闪传卡片、共享工具栏尺寸等）：和原生一样放在 inject/，

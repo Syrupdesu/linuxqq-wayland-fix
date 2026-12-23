@@ -9,3 +9,4 @@ build/
 /packaging/arch/pkg/
 /packaging/arch/*.pkg.tar.*
 /qq-ptt-decode
+/qq-clip-proxy
